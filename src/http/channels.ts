@@ -91,7 +91,15 @@ function onUndiciTrailers(message: any): void {
   if (!f) return;
   undiciRequests.delete(message.request);
   if (undiciBodies) f.rawEnd();
-  else f.noBody();
+  else {
+    if (f.wanted) {
+      log.warnOnce(
+        'undici-no-bodies',
+        `a ${f.ex.host} call was made with a fetch kept from before init(), and this Node (${process.version}) doesn't let its answer be read there: it's recorded without usage. Call init() before the AI SDKs are imported (first thing in the entry file), or pass wrapFetch(fetch) to the SDK.`,
+      );
+    }
+    f.noBody();
+  }
 }
 
 function onUndiciError(message: any): void {

@@ -20,7 +20,7 @@ export interface FakeRequest {
 
 export interface FakeResponse {
   status?: number;
-  headers?: Record<string, string>;
+  headers?: Record<string, string | undefined>;
   json?: unknown;
   /** Server-sent events: each is sent as `data: <JSON>\n\n`, in its own write. */
   sse?: unknown[];
@@ -82,13 +82,15 @@ export class FakeNetwork {
       req.socket.destroy();
       return;
     }
-    const headers: Record<string, string> = { ...(out.headers ?? {}) };
+    const headers: Record<string, string> = Object.fromEntries(Object.entries(out.headers ?? {}).filter((e): e is [string, string] => e[1] !== undefined));
     if (out.sse) {
       res.writeHead(out.status ?? 200, { 'content-type': 'text/event-stream', ...headers });
       let i = 0;
       const next = () => {
         if (i >= out!.sse!.length) return res.end();
-        res.write(`data: ${JSON.stringify(out!.sse![i++])}\n\n`);
+        const event = out!.sse![i++] as any;
+        const name = typeof event?.type === 'string' ? `event: ${event.type}\n` : '';
+        res.write(`${name}data: ${JSON.stringify(event)}\n\n`);
         setTimeout(next, 2);
       };
       next();

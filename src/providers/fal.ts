@@ -124,7 +124,8 @@ export const falWatcher: Watcher = {
         emit(r);
         return;
       }
-      const requestId = get(body, 'request_id');
+      // From the answer; or, when the answer couldn't be read where the request was seen, from fal's header.
+      const requestId = get(body, 'request_id') ?? ex.header(REQUEST_ID_HEADER);
       if (typeof requestId !== 'string' || !requestId) return;
       const start = startRecord(ex, model, 'start');
       start.requestId = requestId;

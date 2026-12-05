@@ -23,6 +23,10 @@ const BEDROCK_HOST = /^bedrock-runtime(?:-fips)?\.([a-z0-9-]+)\.amazonaws\.com$/
 const BEDROCK_CALL = /^\/model\/([^/]+)\/(invoke|invoke-with-response-stream|converse|converse-stream)$/;
 const VERTEX_CALL = /\/projects\/([^/]+)\/locations\/([^/]+)\/publishers\/anthropic\/models\/([^/:]+):(rawPredict|streamRawPredict)$/;
 
+function isFoundry(host: string): boolean {
+  return isAzureHost(host) || host.endsWith('.azure.anthropic.com');
+}
+
 type Kind = { provider: string; model?: string; place: Record<string, string> } | null;
 
 function kind(ex: Exchange): Kind {
@@ -38,7 +42,7 @@ function kind(ex: Exchange): Kind {
   }
   const messages = /\/v1\/messages$/.test(ex.path); // not /v1/messages/batches or /count_tokens
   if (!messages) return null;
-  if (isAzureHost(ex.host)) return { provider: AZURE, place: { azure_resource: ex.host.split('.')[0] } };
+  if (isFoundry(ex.host)) return { provider: AZURE, place: { azure_resource: ex.host.split('.')[0] } };
   const hint = keyHint(ex.requestHeader('x-api-key') ?? ex.requestHeader('authorization'));
   return { provider: ANTHROPIC, place: hint ? { key_hint: hint } : {} };
 }
@@ -140,6 +144,7 @@ export const anthropicWatcher: Watcher = {
   accepts(host, path) {
     if (host === 'api.anthropic.com') return true;
     if (BEDROCK_HOST.test(host)) return true;
+    if (host.endsWith('.azure.anthropic.com')) return true;
     if (isAzureHost(host)) return path.includes('/anthropic/');
     return (host === 'aiplatform.googleapis.com' || host.endsWith('-aiplatform.googleapis.com')) && path.includes('/publishers/anthropic/');
   },
