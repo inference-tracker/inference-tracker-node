@@ -1,4 +1,4 @@
-# @inference-tracker/node
+# inference-tracker-node
 
 Per-user inference cost for AI apps, in Node.
 
@@ -14,13 +14,13 @@ for everything below), no other packages needed.
 ## Setup
 
 ```
-npm install @inference-tracker/node
+npm install inference-tracker-node
 ```
 
 Then, first thing in the app's entry file, before the AI SDKs are imported:
 
 ```ts
-import * as inferenceTracker from '@inference-tracker/node';
+import * as inferenceTracker from 'inference-tracker-node';
 
 inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
 ```
@@ -49,7 +49,7 @@ the repo (`owner/name`, the GitHub repository this code lives in) when they aren
   ```ts
   export async function register() {
     if (process.env.NEXT_RUNTIME === 'nodejs') {
-      const { init } = await import('@inference-tracker/node');
+      const { init } = await import('inference-tracker-node');
       init(process.env.INFERENCE_TRACKER_DSN, { repo: 'acme/web' });
     }
   }

@@ -1,6 +1,6 @@
 // The process-wide setup: init(), record(), flush(), shutdown().
 //
-//     import * as inferenceTracker from '@inference-tracker/node';
+//     import * as inferenceTracker from 'inference-tracker-node';
 //     inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
 //
 // The first argument is the string the product gives when a key is made: where records go, with the key in it.

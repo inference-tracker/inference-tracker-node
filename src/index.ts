@@ -1,6 +1,6 @@
-// @inference-tracker/node: records each AI call a Node app makes, with the user and task it was for.
+// inference-tracker-node: records each AI call a Node app makes, with the user and task it was for.
 //
-//     import * as inferenceTracker from '@inference-tracker/node';
+//     import * as inferenceTracker from 'inference-tracker-node';
 //
 //     inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
 //
