@@ -1,0 +1,198 @@
+# @inference-tracker/node
+
+Per-user inference cost for AI apps, in Node.
+
+A small library that records each inference call (each call to an AI model) where the app makes it: who it was
+for, which provider and model, the provider's request id, the usage the answer reports, and how long it took. The
+provider's bill says how much was spent; the record says who it was for. Prompts, images, outputs and other user
+content are never recorded.
+
+It sends the same records as the Python library, [inference-tracker](https://github.com/inference-tracker/inference-tracker),
+to the same place, with the same connection string. Early work in progress. Node 20 or newer (22.12 or newer
+for everything below), no other packages needed.
+
+## Setup
+
+```
+npm install @inference-tracker/node
+```
+
+Then, first thing in the app's entry file, before the AI SDKs are imported:
+
+```ts
+import * as inferenceTracker from '@inference-tracker/node';
+
+inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
+```
+
+That's all: every call to a provider below is recorded, whichever SDK makes it (openai, @anthropic-ai/sdk and
+its Bedrock and Foundry versions, @google/genai, @fal-ai/client, the Vercel AI SDK, the AWS SDK, plain `fetch`),
+wherever and whenever the client is made. Nothing to wrap.
+
+The key can only send records, so it may be written in the code of a private repo. Set `INFERENCE_TRACKER_DSN`
+to replace the whole string without changing the code (a public repo sets it there and calls `init()` with
+nothing). Without a string nothing is sent and every call below does nothing: nothing is hooked, no answer is
+read, no body parsed. `INFERENCE_TRACKER_ENVIRONMENT` and `INFERENCE_TRACKER_REPO` fill in the environment and
+the repo (`owner/name`, the GitHub repository this code lives in) when they aren't passed.
+
+`init()` can be called again with the same values: it does nothing. So it can sit at the top of every entry point
+(a server, a worker, a script).
+
+### Where to call init()
+
+- **A server (Express, Fastify, Nest, Cloud Run, a worker):** the first line of the entry file. In CommonJS
+  output (tsc with `"module": "commonjs"`), a first `import './tracking'` that calls `init()` runs before the
+  imports after it. In ESM, imports run before the file's own code, so put `init()` in its own module and import
+  it first, or start Node with `--import ./tracking.js`.
+- **Next.js:** in `instrumentation.ts`:
+
+  ```ts
+  export async function register() {
+    if (process.env.NEXT_RUNTIME === 'nodejs') {
+      const { init } = await import('@inference-tracker/node');
+      init(process.env.INFERENCE_TRACKER_DSN, { repo: 'acme/web' });
+    }
+  }
+  ```
+
+  The Edge runtime isn't recorded.
+
+A client made before `init()` (an SDK client made at import, fal's default client) is still recorded: its
+requests are seen through Node's own diagnostics channels. On Node 22 those don't show `fetch`'s answer, so such
+a call is recorded without its usage (a warning says so once); moving `init()` first fixes that, and so does
+passing `fetch: inferenceTracker.wrapFetch(fetch)` to the client.
+
+### Serverless
+
+Records are sent in the background every few seconds. Some hosts freeze the process as soon as the response is
+sent (Vercel functions, Lambda, Cloud Functions, Cloud Run without always-on CPU). There, send them before the
+response ends:
+
+```ts
+init(DSN, { background: false });
+
+// a handler
+await inferenceTracker.context({ userId, flush: true }, () => handle(req));
+```
+
+Or, where the host lets work run after the response (Next.js `after()`, Vercel's `waitUntil()`):
+
+```ts
+import { after } from 'next/server';
+after(() => inferenceTracker.flush());
+```
+
+That flush runs in your request, so it is kept short:
+
+- Only the outermost `context({ flush: true })` block flushes; blocks inside it don't.
+- It gives up after `flushTimeout` seconds (1 by default), and never waits on a busy ingest server (a 429, a
+  Retry-After, a retry): records that didn't go stay queued and go with the next flush.
+- After a flush that didn't get everything through, flushes are skipped for `flushPause` seconds (60 by default),
+  so a slow or down server costs one request a second, not every request.
+
+The background sender, and `shutdown()`, still retry with growing waits. When the event loop runs out, what's
+left is sent before the process exits. No signal handler is added: call `await inferenceTracker.shutdown()` in
+your own SIGTERM handler if you have one.
+
+## Who a call is for
+
+Say who the work is for where it starts. Every call inside the block, and everything it awaits, gets that user and
+task:
+
+```ts
+await inferenceTracker.context({ userId: user.id, taskId: job.id }, () => runJob(job));
+```
+
+Blocks nest: an inner one adds to the outer one. Other values: `callName` (a short name for what the call is
+for), and `parentProvider` with `parentRequestId` for a call made by another call (the server walks up to the
+user and task). Values longer than 256 characters are cut.
+
+The app's functions that made the call (`code.functions`, nearest first, from the stack) go with each call that
+the app awaits directly. They say where a call comes from when no user or task does.
+
+## Two projects in one app
+
+Some calls can go to another project, with that project's key:
+
+```ts
+init(DSN, { projects: { support: SUPPORT_DSN } });
+
+await inferenceTracker.context({ project: 'support', userId: ticket.customerId }, () => draftReply(ticket));
+```
+
+`INFERENCE_TRACKER_DSN_SUPPORT` (the name in capitals, other characters as `_`) replaces the string passed for
+that project. A call in a project without a string is not sent at all, never with another project's key; the
+log says so once.
+
+## Calls no hook sees
+
+```ts
+inferenceTracker.record({ provider: 'acme-ai', model: 'v2', requestId, units: { images: 4 }, settings: { resolution: '1080p' } });
+```
+
+A long call is a `phase: 'start'` record when it's submitted and a `phase: 'finish'` record with the same
+`requestId` when it ends.
+
+### fal webhooks
+
+A fal request submitted with a webhook is finished by the webhook, so record the finish there:
+
+```ts
+app.post('/hooks/fal', (req, res) => {
+  inferenceTracker.fal.webhook(req.body);
+  ...
+});
+```
+
+### The Claude Agent SDK
+
+The Agent SDK runs Claude Code in a child process, where no hook sees its calls. Wrap its `query`:
+
+```ts
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+const query = inferenceTracker.claudeAgent.track(sdkQuery);
+```
+
+With `includePartialMessages: true` each model round trip is one record, with the message id. The result's
+totals cover the rest (subagents, compaction), when where they started is known: a new session, or one this
+process saw the last result of. The provider comes from the child's environment (`CLAUDE_CODE_USE_BEDROCK`,
+`_VERTEX`, `_FOUNDRY`, else Anthropic's API).
+
+## What is recorded
+
+| Provider | Calls | Usage |
+| --- | --- | --- |
+| OpenAI, Azure OpenAI (`openai`, `azure.ai.openai`) | Responses, Chat Completions, Embeddings, Images (also on Vertex's OpenAI-compatible endpoint) | tokens in and out by kind, cached, reasoning, images |
+| Anthropic's API, Bedrock, Claude on Foundry and Vertex (`anthropic`, `aws.bedrock`, `azure.ai.openai`, `gcp.vertex_ai`) | Messages, Bedrock InvokeModel and Converse, streamed or not | all of the input, cache reads and writes (1-hour writes apart), output, web searches |
+| Gemini on Vertex and the Gemini API (`gcp.vertex_ai`, `gcp.gemini`) | generateContent, streams, embeddings, Imagen, Veo | tokens by kind (text, image, audio, video), thinking, images, videos and seconds of video |
+| fal (`fal`) | queue submit, status, result and cancel; `fal.run`; webhooks | inference seconds, billable units |
+| Higgsfield (`higgsfield`) | submit and status | none reported: the settings that set the price |
+| TypeSafe (`typesafe`) | systemOne | tokens in and out |
+
+Settings that change the price are copied by name (resolution, duration, reasoning effort, service tier, the
+Azure resource, the AWS region, the GCP project, the first and last characters of a long API key...), never the
+call's input.
+
+Not recorded: the Edge runtime, Vercel's AI Gateway (`model: 'openai/gpt-5'` strings without a provider package),
+and requests made from another process (use `record()` there).
+
+## How it works
+
+It watches HTTP, not SDKs. `init()`:
+
+- wraps `globalThis.fetch`, reading a copy of each provider answer beside the app (the SDKs that use `fetch`);
+- listens to Node's `http` diagnostics channels, which report each request the `http` module makes, and reads
+  the answer's bytes as they arrive (openai 4 through node-fetch, the AWS SDK, axios, Google's auth library);
+- listens to undici's diagnostics channels, for `fetch` functions kept from before `init()`.
+
+Only requests to the providers' own addresses are followed; anything else passes untouched. The app gets every
+byte as before, in the same order and at the same time. Nothing the library does can throw into the app: a
+failure is a line in the log and a missing record.
+
+Patching SDK classes breaks when a bundler or package manager makes two copies of an SDK; OpenTelemetry
+instrumentation needs its own setup and records prompts unless told not to; loader hooks need a flag on the
+command line. HTTP is the one place every SDK goes through.
+
+## License
+
+Apache 2.0.
