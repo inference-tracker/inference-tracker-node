@@ -1,0 +1,24 @@
+// @inference-tracker/node: records each AI call a Node app makes, with the user and task it was for.
+//
+//     import * as inferenceTracker from '@inference-tracker/node';
+//
+//     inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
+//
+//     await inferenceTracker.context({ userId: req.user.id, taskId: job.id }, () => handle(req));
+//
+// Prompts, images and outputs are never recorded. Without a key nothing is sent and nothing is read.
+
+import { webhook, WORKFLOW_ENVELOPE_HEADER } from './providers/fal.js';
+import { track } from './providers/claude-agent.js';
+
+export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
+export { context, current, type Context, type ContextOptions } from './context.js';
+export { wrapFetch } from './http/fetch.js';
+export { type RecordInput, type Phase, type Status } from './record.js';
+export { VERSION } from './version.js';
+
+/** fal: the finish of a call whose result went to a webhook, and the header that asks for a workflow's steps. */
+export const fal = { webhook, WORKFLOW_ENVELOPE_HEADER };
+
+/** The Claude Agent SDK, whose model calls leave from a child process: wrap its query function. */
+export const claudeAgent = { track };
