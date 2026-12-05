@@ -203,7 +203,8 @@ export async function shutdown(timeoutS = 5): Promise<void> {
 
 setFlusher(flush);
 
-/** Sends what's left when the event loop runs out. A signal handler is never added: it would change how the app stops. */
+/**
+ * Sends what's left when the event loop runs out (the senders keep running: the app may do more). A signal handler is never added: it would change how the app stops. */
 function exitHook(): void {
   const s = state();
   if (s.exitHook) return;
@@ -212,7 +213,7 @@ function exitHook(): void {
   process.on('beforeExit', () => {
     if (running || [...s.clients.values()].every((c) => c.pending() === 0)) return;
     running = true;
-    void shutdown(5).finally(() => {
+    void Promise.all([...s.clients.values()].map((c) => c.drainNow(5))).finally(() => {
       running = false;
     });
   });

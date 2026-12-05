@@ -166,6 +166,28 @@ export class Client {
     }
   }
 
+  /**
+   * Sends what's left, retrying for up to `timeoutS` seconds, and keeps going afterwards (for when the event loop
+   * runs dry: the app may still have more to do after that). True when nothing is left.
+   */
+  async drainNow(timeoutS = 5): Promise<boolean> {
+    const deadline = Date.now() + timeoutS * 1000;
+    try {
+      if (this.sending) await raceUntil(this.sending, deadline);
+      if (this.sending || this.stopped) return this.queue.length === 0;
+      const run = this.drain(deadline, 'shutdown');
+      this.sending = run;
+      try {
+        return await run;
+      } finally {
+        if (this.sending === run) this.sending = null;
+      }
+    } catch (error) {
+      log.warn('sending when the app went idle failed', error);
+      return false;
+    }
+  }
+
   /** Stops the timer and sends what's left, retrying for up to `timeoutS` seconds. */
   async shutdown(timeoutS = 5): Promise<void> {
     this.stopped = true;
