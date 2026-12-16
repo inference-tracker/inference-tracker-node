@@ -9,11 +9,12 @@
 // written to the prompt cache (cached_input_tokens, cache_write_input_tokens; the hour-long cache's writes apart as
 // cache_write_1h_input_tokens, since they cost more); output_tokens; web searches. Settings that change the price:
 // service tier, speed, the region the call was kept in, the thinking budget, Bedrock's latency mode, and where the
-// call went (AWS region, Azure resource, Google project).
+// call went (AWS region, Azure resource, Google project). A failed call carries the error's message as the answer
+// (or the stream's error event) says it.
 
 import { get, headerNumber, num, put, type Exchange, type Watcher } from '../http/exchange.js';
 import { asCode } from '../record.js';
-import { emit, failure, firstCode, keyHint, recordFor, text } from './common.js';
+import { emit, failure, firstCode, httpMessage, keyHint, recordFor, text } from './common.js';
 import { AZURE, isAzureHost, VERTEX } from './openai.js';
 
 export const ANTHROPIC = 'anthropic';
@@ -109,7 +110,7 @@ function errorOf(ex: Exchange, answer: any): string {
   return firstCode(amz, get(answer, 'error', 'type'), get(answer, '__type'), get(answer, 'error', 'code')) ?? `http_${ex.status}`;
 }
 
-function record(ex: Exchange, k: NonNullable<Kind>, answer: any, errorType: string | null, error?: unknown): void {
+function record(ex: Exchange, k: NonNullable<Kind>, answer: any, errorType: string | null, error?: unknown, message: string | null = null): void {
   const body = ex.requestJson();
   const requested = k.model ?? text(get(body, 'model'));
   let model = requested ?? null;
@@ -133,6 +134,7 @@ function record(ex: Exchange, k: NonNullable<Kind>, answer: any, errorType: stri
       requestId,
       status: f ? f.status : errorType ? 'error' : 'ok',
       errorType: f ? f.errorType : errorType,
+      errorMessage: f ? f.errorMessage : errorType ? message : null,
       units: answer ? anthropicUnits(answer, ex) : {},
       settings,
     }),
@@ -156,11 +158,13 @@ export const anthropicWatcher: Watcher = {
     if (!k) return;
     let answer = body && typeof body === 'object' ? body : {};
     let errorType: string | null = typeof answer.error_code === 'string' ? asCode(answer.error_code) : null;
+    let message: string | null = errorType && typeof answer.error_message === 'string' ? answer.error_message : null; // a stream that failed
     if (!ex.ok) {
       errorType = errorOf(ex, answer);
+      message = httpMessage(ex, body);
       answer = {};
     }
-    record(ex, k, answer, errorType);
+    record(ex, k, answer, errorType, undefined, message);
   },
   failed(ex) {
     const k = kind(ex);

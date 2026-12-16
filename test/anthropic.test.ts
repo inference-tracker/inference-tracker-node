@@ -4,7 +4,7 @@ import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
 import { AnthropicFoundry } from '@anthropic-ai/foundry-sdk';
 import * as tracker from '../src/index.js';
 import { Catcher, FakeNetwork, settle } from './harness.js';
-import { bedrockChunks } from './eventstream.js';
+import { bedrockChunks, frame } from './eventstream.js';
 
 const net = new FakeNetwork();
 const catcher = new Catcher();
@@ -44,6 +44,7 @@ beforeAll(async () => {
   net.route((r) => {
     if (r.host === 'api.anthropic.com' && r.path === '/v1/messages') {
       const body = r.json();
+      if (body.stream && body.model === 'overloaded') return { sse: [streamEvents('claude-opus-5-5')[0], { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }] };
       if (body.stream) return { sse: streamEvents(body.model) };
       return { json: message(body.model), headers: { 'request-id': 'req_011' } };
     }
@@ -51,6 +52,10 @@ beforeAll(async () => {
     if (r.host.startsWith('bedrock-runtime.') && bedrock) {
       const model = decodeURIComponent(bedrock[1]);
       if (model.includes('throttled')) return { status: 429, json: { message: 'slow down' }, headers: { 'x-amzn-errortype': 'ThrottlingException:http://internal.amazon.com/coral/com.amazon.bedrock/', 'x-amzn-requestid': 'aws-req-t' } };
+      if (model.includes('cut-off')) {
+        const raw = Buffer.concat([bedrockChunks(streamEvents(model).slice(0, 1)), frame({ ':message-type': 'exception', ':exception-type': 'modelStreamErrorException', ':content-type': 'application/json' }, { message: 'The model stopped  early.' })]);
+        return { raw, headers: { 'content-type': 'application/vnd.amazon.eventstream', 'x-amzn-requestid': 'aws-req-x' } };
+      }
       if (bedrock[2] === 'invoke') return { json: message(model, 'msg_bdrk_01'), headers: { 'x-amzn-requestid': 'aws-req-1' } };
       return { raw: bedrockChunks(streamEvents(model)), headers: { 'content-type': 'application/vnd.amazon.eventstream', 'x-amzn-requestid': 'aws-req-2' } };
     }
@@ -127,7 +132,25 @@ describe('Bedrock', () => {
     const client = new AnthropicBedrock({ awsRegion: 'eu-west-1', awsAccessKey: 'AKIAFAKE', awsSecretKey: 'fake', maxRetries: 0 });
     await expect(client.messages.create({ model: 'eu.anthropic.throttled', max_tokens: 1, messages: [{ role: 'user', content: 'x' }] })).rejects.toThrow();
     const [rec] = await records();
-    expect(rec).toMatchObject({ status: 'error', 'error.type': 'ThrottlingException', 'gen_ai.response.id': 'aws-req-t' });
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'ThrottlingException', 'error.message': 'slow down', 'gen_ai.response.id': 'aws-req-t' });
+  });
+
+  it("records a stream Bedrock cut off with the exception's code and message", async () => {
+    const client = new AnthropicBedrock({ awsRegion: 'eu-west-1', awsAccessKey: 'AKIAFAKE', awsSecretKey: 'fake', maxRetries: 0 });
+    const stream = client.messages.stream({ model: 'eu.anthropic.cut-off', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] });
+    await stream.finalMessage().catch(() => undefined);
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'modelStreamErrorException', 'error.message': 'The model stopped early.', 'gen_ai.response.id': 'aws-req-x' });
+  });
+});
+
+describe("Anthropic's API, a stream that fails", () => {
+  it("records the error event's type and message", async () => {
+    const client = new Anthropic({ apiKey: KEY, maxRetries: 0 });
+    const stream = client.messages.stream({ model: 'overloaded', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] });
+    await stream.finalMessage().catch(() => undefined);
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'overloaded_error', 'error.message': 'Overloaded', 'gen_ai.response.id': 'msg_s' });
   });
 });
 
