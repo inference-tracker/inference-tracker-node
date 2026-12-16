@@ -10,6 +10,7 @@
 
 import { webhook, WORKFLOW_ENVELOPE_HEADER } from './providers/fal.js';
 import { track } from './providers/claude-agent.js';
+import { inside as runpodInside, webhook as runpodWebhook } from './providers/runpod.js';
 
 export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
 export { context, current, type Context, type ContextOptions } from './context.js';
@@ -22,3 +23,6 @@ export const fal = { webhook, WORKFLOW_ENVELOPE_HEADER };
 
 /** The Claude Agent SDK, whose model calls leave from a child process: wrap its query function. */
 export const claudeAgent = { track };
+
+/** RunPod: the finish of a job whose result went to a webhook, and a worker's job as the parent of its calls. */
+export const runpod = { webhook: runpodWebhook, inside: runpodInside };

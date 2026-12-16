@@ -12,12 +12,16 @@
 //
 // A failed call carries the error's message as the answer (or the stream's error event) says it.
 //
+// A RunPod serverless endpoint's OpenAI-compatible route (https://api.runpod.ai/v2/<endpoint id>/openai/v1, vLLM
+// workers) is recorded as provider "runpod", with the model as sent and the endpoint id as runpod_endpoint.
+//
 // Not recorded: files, uploads, batches, fine-tuning, vector stores, the Agents SDK's trace uploads
 // (/v1/traces/ingest) and other requests that aren't inference.
 
 import { get, numberish, put, type Exchange, type Watcher } from '../http/exchange.js';
 import { asCode } from '../record.js';
 import { emit, failure, firstCode, httpMessage, keyHint, recordFor, text } from './common.js';
+import { HOST as RUNPOD_HOST, OPENAI_ROUTE as RUNPOD_ROUTE, PROVIDER as RUNPOD } from './runpod.js';
 
 export const OPENAI = 'openai';
 export const AZURE = 'azure.ai.openai';
@@ -53,6 +57,10 @@ function where(ex: Exchange): Where {
     return { provider: VERTEX, place: m ? { gcp_project: m[1], gcp_location: m[2] } : {} };
   }
   if (isAzureHost(ex.host)) return { provider: AZURE, place: { azure_resource: ex.host.split('.')[0] } };
+  if (ex.host === RUNPOD_HOST) {
+    const m = RUNPOD_ROUTE.exec(ex.path);
+    return { provider: RUNPOD, place: m ? { runpod_endpoint: decodeURIComponent(m[1]) } : {} };
+  }
   const hint = keyHint(ex.requestHeader('authorization'));
   return { provider: OPENAI, place: hint ? { key_hint: hint } : {} };
 }
@@ -74,6 +82,11 @@ function route(ex: Exchange): Route {
       if (ENDPOINTS[p] || p === 'responses') return ENDPOINTS[p] ?? 'responses';
     }
     return null; // a model with a route of its own (FLUX.2-pro at /flux-2-pro): read by the answer's shape
+  }
+  if (ex.host === RUNPOD_HOST) {
+    const m = RUNPOD_ROUTE.exec(ex.path); // only the OpenAI-compatible route; jobs are the runpod watcher's
+    if (!m) return false;
+    parts = (m[2] ?? '').split('/').filter(Boolean);
   }
   if (parts.length && /^v\d+$/.test(parts[0])) parts = parts.slice(1);
   if (!parts.length || NOT_CALLS.has(parts[0]) || parts[parts.length - 1] === 'cancel') return false;
@@ -227,6 +240,7 @@ export const openaiWatcher: Watcher = {
   name: 'openai',
   accepts(host, path) {
     if (host === 'api.openai.com' || host.endsWith('.api.openai.com')) return true;
+    if (host === RUNPOD_HOST) return RUNPOD_ROUTE.test(path);
     if (isAzureHost(host)) return !path.includes('/anthropic/');
     return isVertexHost(host) && path.includes('/endpoints/openapi');
   },

@@ -10,6 +10,7 @@ import { falWatcher } from './providers/fal.js';
 import { googleWatcher } from './providers/google.js';
 import { higgsfieldWatcher } from './providers/higgsfield.js';
 import { openaiWatcher } from './providers/openai.js';
+import { runpodWatcher } from './providers/runpod.js';
 import { typesafeWatcher } from './providers/typesafe.js';
 import { state } from './state.js';
 
@@ -22,6 +23,7 @@ export function watchers(): void {
   addWatcher(falWatcher);
   addWatcher(higgsfieldWatcher);
   addWatcher(typesafeWatcher);
+  addWatcher(runpodWatcher);
 }
 
 export function attach(): void {

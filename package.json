@@ -39,7 +39,6 @@
     "test": "vitest run",
     "prepack": "npm run build"
   },
-  "dependencies": {},
   "devDependencies": {
     "@ai-sdk/amazon-bedrock": "^5.0.155",
     "@ai-sdk/anthropic": "^4.0.115",
@@ -56,6 +55,7 @@
     "ai": "^7.1.1",
     "openai": "^4.104.0",
     "openai6": "npm:openai@^6.49.0",
+    "runpod-sdk": "^2.2.0",
     "tsup": "^9.0.0",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2"
