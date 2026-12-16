@@ -10,6 +10,7 @@
 
 import { webhook, WORKFLOW_ENVELOPE_HEADER } from './providers/fal.js';
 import { track } from './providers/claude-agent.js';
+import { apps as modalApps, fromName as modalFromName, track as modalTrack } from './providers/modal.js';
 import { inside as runpodInside, webhook as runpodWebhook } from './providers/runpod.js';
 
 export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
@@ -26,3 +27,6 @@ export const claudeAgent = { track };
 
 /** RunPod: the finish of a job whose result went to a webhook, and a worker's job as the parent of its calls. */
 export const runpod = { webhook: runpodWebhook, inside: runpodInside };
+
+/** Modal: names the apps behind web endpoints, and wraps the JavaScript SDK's functions (its calls go over gRPC). */
+export const modal = { apps: modalApps, track: modalTrack, fromName: modalFromName };

@@ -9,6 +9,7 @@ import { anthropicWatcher } from './providers/anthropic.js';
 import { falWatcher } from './providers/fal.js';
 import { googleWatcher } from './providers/google.js';
 import { higgsfieldWatcher } from './providers/higgsfield.js';
+import { modalWatcher } from './providers/modal.js';
 import { openaiWatcher } from './providers/openai.js';
 import { runpodWatcher } from './providers/runpod.js';
 import { typesafeWatcher } from './providers/typesafe.js';
@@ -24,6 +25,7 @@ export function watchers(): void {
   addWatcher(higgsfieldWatcher);
   addWatcher(typesafeWatcher);
   addWatcher(runpodWatcher);
+  addWatcher(modalWatcher);
 }
 
 export function attach(): void {

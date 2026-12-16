@@ -13,6 +13,8 @@ import { asCode, errorMessage } from '../record.js';
 export interface Exchange {
   method: string;
   url: URL;
+  /** Where the answer came from, when fetch followed redirects to another address. */
+  responseUrl?: URL;
   host: string;
   path: string;
   query: URLSearchParams;

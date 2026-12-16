@@ -70,6 +70,7 @@ function start(args: any[]): Follow | null {
 
 function observe(followed: Follow, response: Response): void {
   try {
+    if (response.redirected && response.url) followed.ex.responseUrl = new URL(response.url);
     const wanted = followed.answer(response.status, (name) => response.headers.get(name) ?? undefined);
     if (!wanted) return;
     if (!response.body || response.bodyUsed) return followed.noBody();
