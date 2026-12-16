@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import * as tracker from '../src/index.js';
 import { cleanRepo, projectEnv } from '../src/client.js';
 import { Client } from '../src/sender.js';
-import { newRecord } from '../src/record.js';
+import { errorMessage, newRecord, toWire } from '../src/record.js';
 import { Catcher, settle } from './harness.js';
 
 const catcher = new Catcher();
@@ -95,6 +95,49 @@ describe('record() and context()', () => {
       tracker.record({ provider: 'fal', model: 'fal-ai/flux/dev' });
     });
     expect(catcher.records()).toHaveLength(1);
+  });
+});
+
+describe('error messages', () => {
+  it('sends a failed call\'s message, whitespace collapsed, cut to 2,000 characters', () => {
+    const r = newRecord({ provider: 'fal', model: 'fal-ai/flux/dev', status: 'error', errorType: 'http_400', errorMessage: 'bad \n\t input' }, {});
+    expect(toWire(r)).toMatchObject({ 'error.message': 'bad input', 'error.type': 'http_400' });
+    r.errorMessage = 'x'.repeat(2100);
+    const sent = toWire(r)['error.message'] as string;
+    expect(sent).toHaveLength(2000);
+    expect(sent).toBe('x'.repeat(1999) + '…');
+    r.errorMessage = '  ';
+    expect(toWire(r)).not.toHaveProperty('error.message');
+    expect(errorMessage('y'.repeat(2000))).toBe('y'.repeat(2000)); // exactly 2,000: not cut
+  });
+
+  it('reads the message of an error answer', () => {
+    expect(errorMessage({ error: { code: 'invalid_value', message: 'Invalid size.' } })).toBe('Invalid size.');
+    expect(errorMessage({ error: 'Invalid status code: 422' })).toBe('Invalid status code: 422');
+    expect(errorMessage({ detail: 'Request timed out' })).toBe('Request timed out');
+    expect(errorMessage({ detail: [{ msg: 'field required', loc: ['body'] }, { msg: 'too long' }] })).toBe('field required; too long');
+    expect(errorMessage({ message: 'slow down' })).toBe('slow down');
+    expect(errorMessage({ msg: 'slow down' })).toBe('slow down');
+    expect(errorMessage('upstream connect error')).toBe('upstream connect error');
+    for (const body of [{ error: { code: 'x' } }, { detail: [] }, { status: 500 }, '', '<html>Bad Gateway</html>', null, 42]) expect(errorMessage(body)).toBeNull();
+  });
+
+  it("reads an error's message, its cause's, or the answer it kept", () => {
+    expect(errorMessage(new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 127.0.0.1:443') }))).toBe('fetch failed: connect ECONNREFUSED 127.0.0.1:443');
+    expect(errorMessage(Object.assign(new Error('400 status code'), { error: { message: 'Invalid size.' } }))).toBe('Invalid size.');
+    expect(errorMessage(Object.assign(new Error('Request failed with status code 400'), { response: { data: { error: 'Unauthorized' } } }))).toBe('Unauthorized');
+    expect(errorMessage(new Error('plain'))).toBe('plain');
+    expect(errorMessage(new Error())).toBeNull();
+  });
+
+  it("takes a URL's query out", () => {
+    expect(errorMessage(new Error("failed for url 'https://api.example.com/v1/x?key=SECRET&b=2' (400)"))).toBe("failed for url 'https://api.example.com/v1/x' (400)");
+  });
+
+  it('is kept on a record() made by hand', async () => {
+    tracker.record({ provider: 'acme-ai', model: 'v2', status: 'error', errorType: 'refused', errorMessage: 'The prompt was refused.' });
+    await flushed();
+    expect(catcher.records()[0]).toMatchObject({ 'error.type': 'refused', 'error.message': 'The prompt was refused.' });
   });
 });
 

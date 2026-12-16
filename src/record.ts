@@ -1,7 +1,11 @@
 // One record per inference call: who it was for, what was called, and what it used.
 //
-// Never holds prompts, images, URLs or outputs. Cost is not here either: it comes from the provider's bill,
-// matched by request id or split by the usage in `units`.
+// Doesn't take the call's whole input or output (prompts, images, URLs), only what says who, what and how much; a
+// failed call's error message is kept as the provider wrote it, and may quote what was sent. Cost is not here
+// either: it comes from the provider's bill, matched by request id or split by the usage in `units`.
+//
+// A failed call carries its error twice: errorType, a code ("ECONNRESET", "http_400"), and errorMessage, the
+// error's text cut to 2,000 characters, so the product can show why it failed.
 //
 // A call can be recorded in two parts when its result arrives somewhere else (fal's queue with a webhook, Veo's
 // long-running operations): a "start" record when it is sent and a "finish" record when the result comes back.
@@ -29,8 +33,10 @@ export interface RecordInput {
   requestId?: string | null;
   /** Leave out on a "start". */
   status?: Status | null;
-  /** The error's class name or the provider's code, never a message. */
+  /** The error's class name or the provider's code: always a code. */
   errorType?: string | null;
+  /** What the error said (see errorMessage()), cut to 2,000 characters. Only on a failed call. */
+  errorMessage?: string | null;
   /** Unix seconds. */
   startedAt?: number | null;
   durationS?: number | null;
@@ -98,6 +104,7 @@ export function toWire(r: Rec): Record<string, unknown> {
     'gen_ai.response.id': r.requestId,
     status: r.status,
     'error.type': errorType(r.errorType),
+    'error.message': message(r.errorMessage),
     started_at: r.startedAt,
     duration_s: r.durationS,
     units: numbers(r.units),
@@ -158,7 +165,7 @@ function errorType(value: string | null | undefined): string | null {
 
 /**
  * `value` when it looks like a code ("content_policy_violation", "INVALID_ARGUMENT", "429"), else null: a
- * provider's free text (a reason, a message) can quote the input, so it never goes on a record.
+ * provider's free text (a reason, a message) is not a code; it goes in errorMessage.
  */
 export function asCode(value: unknown): string | null {
   if (typeof value === 'number' && Number.isInteger(value)) value = String(value);
@@ -167,7 +174,7 @@ export function asCode(value: unknown): string | null {
 
 /**
  * What goes in errorType for an error: a code it carries when it looks like one (ECONNREFUSED, UND_ERR_SOCKET),
- * its own or its cause's, else its class name. Never the message: it can quote the input.
+ * its own or its cause's, else its class name. Its message goes in errorMessage.
  */
 export function errorName(error: unknown): string {
   try {
@@ -201,4 +208,78 @@ export function cancelled(error: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+// --- error messages -------------------------------------------------------------------------------------
+
+export const MESSAGE_LIMIT = 2000; // characters of an error message kept on a record
+// A URL's query and fragment, taken out of a message: a key can be sent there (Google's ?key=...).
+const URL_QUERY = /(https?:\/\/[^\s?#'"<>]*)[?#][^\s'"<>]*/g;
+
+/**
+ * Why a call failed, in words, from what a hook has: an error, or the body of an error answer. Cut to 2,000
+ * characters, whitespace collapsed, a URL's query taken out; null when there is nothing useful. Never throws.
+ *
+ * - An error: the provider's message when the error kept the answer (`.body`, `.error`, axios' `.response.data`),
+ *   else its message, with its cause's ("fetch failed: connect ECONNREFUSED ...").
+ * - A body: { error: { message } }, { error: "..." }, { detail: "..." or [{ msg }] } (fal), { message } or { msg };
+ *   or a short text.
+ */
+export function errorMessage(source: unknown): string | null {
+  try {
+    if (source instanceof Error) return message(fromError(source));
+    return message(fromBody(source));
+  } catch {
+    return null;
+  }
+}
+
+function fromError(error: Error): string | null {
+  const e = error as Error & { body?: unknown; error?: unknown; response?: { data?: unknown } };
+  const found = fromBody(e.body) ?? (typeof e.error === 'object' ? fromBody(e.error) : null) ?? fromBody(e.response?.data);
+  if (found) return found;
+  const own = typeof e.message === 'string' ? e.message.trim() : '';
+  const cause = (e as { cause?: unknown }).cause;
+  const because = cause instanceof Error && typeof cause.message === 'string' ? cause.message.trim() : '';
+  if (own && because && !own.includes(because)) return `${own}: ${because}`;
+  return own || because || null;
+}
+
+function fromBody(body: unknown, depth = 0): string | null {
+  if (depth > 5) return null;
+  if (typeof body === 'string') {
+    const text = body.trim();
+    return !text || text.startsWith('<') ? null : text; // an HTML page says nothing useful
+  }
+  if (Array.isArray(body)) return body.length === 1 ? fromBody(body[0], depth + 1) : null;
+  if (typeof body !== 'object' || body === null) return null;
+  const b = body as Record<string, unknown>;
+  const error = b.error;
+  if (typeof error === 'object' && error !== null && !Array.isArray(error)) {
+    const found = fromBody(error, depth + 1);
+    if (found) return found;
+  } else if (typeof error === 'string' && error.trim()) {
+    return error;
+  }
+  const detail = b.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    // fal's (and FastAPI's) [{ msg, type, loc }]
+    const msgs = detail.filter((d) => typeof d === 'object' && d !== null && typeof d.msg === 'string' && d.msg).map((d) => d.msg as string);
+    if (msgs.length) return msgs.join('; ');
+  }
+  for (const key of ['message', 'msg', 'Message']) {
+    const value = b[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
+}
+
+/** A last check that errorMessage is short text, whatever a hook put there. */
+function message(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.split(/\s+/).filter(Boolean).join(' ').replace(URL_QUERY, '$1');
+  if (!text) return null;
+  const chars = Array.from(text); // counted as the Python library counts them: by character
+  return chars.length <= MESSAGE_LIMIT ? text : chars.slice(0, MESSAGE_LIMIT - 1).join('') + '…';
 }

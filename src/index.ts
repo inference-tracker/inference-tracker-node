@@ -14,7 +14,7 @@ import { track } from './providers/claude-agent.js';
 export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
 export { context, current, type Context, type ContextOptions } from './context.js';
 export { wrapFetch } from './http/fetch.js';
-export { type RecordInput, type Phase, type Status } from './record.js';
+export { errorMessage, type RecordInput, type Phase, type Status } from './record.js';
 export { VERSION } from './version.js';
 
 /** fal: the finish of a call whose result went to a webhook, and the header that asks for a workflow's steps. */

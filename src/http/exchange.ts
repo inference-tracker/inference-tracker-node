@@ -8,7 +8,7 @@
 // goes: no text of an answer is kept.
 
 import type { Context } from '../context.js';
-import { asCode } from '../record.js';
+import { asCode, errorMessage } from '../record.js';
 
 export interface Exchange {
   method: string;
@@ -25,6 +25,8 @@ export interface Exchange {
   clock: number; // performance.now() when it was sent
   durationS: number; // until the answer was read (or the headers, when it isn't), or the error
   error?: unknown; // why there is no answer
+  /** A failed answer's body when it isn't JSON (its first 2,000 characters), for its error message. */
+  text?: string;
   ctx: Context; // who the call was for, read when it was sent
   code: string[] | null; // the app's functions that sent it
   readonly ok: boolean;
@@ -97,6 +99,8 @@ export class BodyReader {
   private readonly decoder = new TextDecoder();
   readonly summary: Record<string, any> = {};
   private tooBig = false;
+  /** A JSON answer that didn't parse: its first characters (an error page's text says why the call failed). */
+  unparsed?: string;
 
   constructor(private readonly kind: BodyKind, private readonly limit = MAX_JSON) {}
 
@@ -127,7 +131,9 @@ export class BodyReader {
     try {
       if (this.kind === 'json') {
         if (this.tooBig) return undefined;
-        const value = parseJson(Buffer.concat(this.parts).toString('utf8'));
+        const raw = Buffer.concat(this.parts).toString('utf8');
+        const value = parseJson(raw);
+        if (value === undefined && raw) this.unparsed = raw.slice(0, 2000);
         this.parts = [];
         return value;
       }
@@ -171,6 +177,7 @@ export class BodyReader {
       this.binary = this.binary.subarray(total);
       if (headers[':message-type'] === 'exception' || headers[':message-type'] === 'error') {
         this.summary.error_code ??= asCode(headers[':exception-type'] ?? headers[':error-code']) ?? 'error';
+        this.summary.error_message ??= errorMessage(parseJson(payload)) ?? undefined;
         continue;
       }
       const event = parseJson(payload);
@@ -226,9 +233,18 @@ export function absorb(summary: Record<string, any>, event: any, depth = 0): voi
   }
   if (depth === 0) {
     const type = event.type;
-    if (type === 'error') summary.error_code = asCode(event.error?.type) ?? asCode(event.code) ?? asCode(event.error?.code) ?? 'error';
-    else if (type === 'response.failed') summary.error_code = asCode(event.response?.error?.code) ?? 'failed';
-    else if (isObject(event.error) && !summary.error_code) summary.error_code = asCode(event.error.code) ?? asCode(event.error.status) ?? asCode(event.error.type) ?? 'error';
+    let failed = false;
+    if (type === 'error') {
+      summary.error_code = asCode(event.error?.type) ?? asCode(event.code) ?? asCode(event.error?.code) ?? 'error';
+      failed = true;
+    } else if (type === 'response.failed') {
+      summary.error_code = asCode(event.response?.error?.code) ?? 'failed';
+      summary.error_message = errorMessage(event.response?.error?.message) ?? undefined;
+    } else if (isObject(event.error) && !summary.error_code) {
+      summary.error_code = asCode(event.error.code) ?? asCode(event.error.status) ?? asCode(event.error.type) ?? 'error';
+      failed = true;
+    }
+    if (failed) summary.error_message = errorMessage(event) ?? undefined; // { error: { message } } or { message }
   }
   for (const field of WRAPPERS) absorb(summary, event[field], depth + 1);
 }

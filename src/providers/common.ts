@@ -2,7 +2,7 @@
 
 import { send } from '../client.js';
 import type { Exchange } from '../http/exchange.js';
-import { asCode, cancelled, errorName, newRecord, type Rec, type RecordInput } from '../record.js';
+import { asCode, cancelled, errorMessage, errorName, newRecord, type Rec, type RecordInput } from '../record.js';
 
 /** A record for a call seen over HTTP: who it was for, the app's functions and the timing come from the exchange. */
 export function recordFor(ex: Exchange, input: RecordInput): Rec {
@@ -42,9 +42,23 @@ export function emit(rec: Rec): void {
   send(rec);
 }
 
-/** Status and error type for a request that got no answer. */
-export function failure(error: unknown): { status: 'cancelled' | 'error'; errorType: string } {
-  return { status: cancelled(error) ? 'cancelled' : 'error', errorType: errorName(error) };
+/**
+ * Status, error type and message for a request that got no answer. The app stopping its wait ("cancelled") isn't
+ * the call failing: no message then.
+ */
+export function failure(error: unknown): { status: 'cancelled' | 'error'; errorType: string; errorMessage: string | null } {
+  const stopped = cancelled(error);
+  return { status: stopped ? 'cancelled' : 'error', errorType: errorName(error), errorMessage: stopped ? null : errorMessage(error) };
+}
+
+/**
+ * Why a request failed, in words: from the error when it got no answer, else from the answer's body (when the
+ * watcher read it) or its text. Null for an answer that worked or says nothing.
+ */
+export function httpMessage(ex: Exchange, body: unknown): string | null {
+  if (ex.error !== undefined) return cancelled(ex.error) ? null : errorMessage(ex.error);
+  if (ex.ok) return null;
+  return errorMessage(body) ?? errorMessage(ex.text);
 }
 
 /** The first of these that looks like a code. */

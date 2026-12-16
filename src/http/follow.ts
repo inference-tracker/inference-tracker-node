@@ -205,6 +205,7 @@ export class Follow {
     let body: unknown;
     try {
       body = this.reader ? this.reader.end() : undefined;
+      if (body === undefined && !this.ex.ok && this.reader?.unparsed) this.ex.text = this.reader.unparsed;
     } catch {
       body = undefined;
     }
