@@ -10,6 +10,8 @@
 // - PUT .../requests/<id>/cancel, accepted: the finish, "cancelled".
 // - POST https://fal.run/<endpoint>: one "call" record with the request id from the x-fal-request-id header.
 //
+// A failed call, webhook or workflow step carries the error's message as fal wrote it.
+//
 // Uploads, status streams and other hosts pass through unseen. Settings: of the input, only the names in SETTINGS
 // (the ones that change the price) are copied; never the whole input, so prompts and media URLs stay out.
 
@@ -17,8 +19,8 @@ import { get, headerNumber, isObject, type Exchange, type Watcher } from '../htt
 import { activeHere } from '../client.js';
 import { current } from '../context.js';
 import * as log from '../log.js';
-import { asCode, newRecord, type Rec } from '../record.js';
-import { emit, failure, finishOf, pick, recordFor } from './common.js';
+import { asCode, errorMessage, newRecord, type Rec } from '../record.js';
+import { emit, failure, finishOf, httpMessage, pick, recordFor } from './common.js';
 
 export const PROVIDER = 'fal';
 export const REQUEST_ID_HEADER = 'x-fal-request-id';
@@ -67,15 +69,27 @@ function fromFal(ex: Exchange): boolean {
   return ex.status < 500 || ex.header(REQUEST_ID_HEADER) !== undefined;
 }
 
-function detailCode(data: unknown, depth = 0): string | null {
+/** The first entry of the first `detail` list found in `data`, looking only through objects. */
+function firstDetail(data: unknown, depth = 0): Record<string, any> | null {
   if (!isObject(data) || depth > 20) return null;
   const details = data.detail;
-  if (Array.isArray(details) && isObject(details[0])) return asCode(details[0].error_code) ?? asCode(details[0].type);
+  if (Array.isArray(details) && isObject(details[0])) return details[0];
   for (const v of Object.values(data)) {
-    const found = detailCode(v, depth + 1);
+    const found = firstDetail(v, depth + 1);
     if (found) return found;
   }
   return null;
+}
+
+function detailCode(data: unknown): string | null {
+  const first = firstDetail(data);
+  return first ? asCode(first.error_code) ?? asCode(first.type) : null;
+}
+
+/** A webhook's failure in words: the payload's own message or detail, else the body's `error` ("Invalid status code: 422"). */
+function webhookMessage(body: Record<string, any>): string | null {
+  const first = firstDetail(body.payload);
+  return errorMessage(body.payload) ?? (first ? errorMessage({ detail: [first] }) : null) ?? errorMessage(body.error);
 }
 
 function httpErrorType(ex: Exchange, body: unknown): string | null {
@@ -91,10 +105,11 @@ function billable(ex: Exchange, units: Record<string, number>): void {
   if (n !== undefined) units.billable_units = n;
 }
 
-function finish(call: Call, errorType: string | null, result?: unknown): void {
+function finish(call: Call, errorType: string | null, result?: unknown, message: string | null = null): void {
   const id = call.start.requestId;
   if (id) open.delete(id);
-  emit(finishOf(call.start, { requestId: id, status: errorType ? 'error' : 'ok', errorType, units: { ...call.units } }));
+  const why = errorType && errorType !== 'cancelled' ? message : null;
+  emit(finishOf(call.start, { requestId: id, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: { ...call.units } }));
   if (result !== undefined) safeSteps(result, id, { userId: call.start.userId, taskId: call.start.taskId, callName: call.start.callName }, call.start.project);
 }
 
@@ -121,6 +136,7 @@ export const falWatcher: Watcher = {
         r.requestId = ex.header(REQUEST_ID_HEADER) ?? null;
         r.status = 'error';
         r.errorType = httpErrorType(ex, body) ?? `http_${ex.status}`;
+        r.errorMessage = httpMessage(ex, body);
         emit(r);
         return;
       }
@@ -137,6 +153,7 @@ export const falWatcher: Watcher = {
       r.requestId = ex.header(REQUEST_ID_HEADER) ?? null;
       r.status = ex.ok ? 'ok' : 'error';
       r.errorType = ex.ok ? null : httpErrorType(ex, body) ?? `http_${ex.status}`;
+      r.errorMessage = httpMessage(ex, body);
       billable(ex, r.units);
       emit(r);
       if (ex.ok && asksEnvelope(ex) && r.requestId) safeSteps(body, r.requestId, { userId: r.userId, taskId: r.taskId, callName: r.callName }, r.project);
@@ -155,7 +172,7 @@ export const falWatcher: Watcher = {
         errorType = `http_${ex.status}`;
       }
       billable(ex, call.units);
-      finish(call, errorType, ex.ok && call.envelope ? body : undefined);
+      finish(call, errorType, ex.ok && call.envelope ? body : undefined, httpMessage(ex, body));
     } else if (kind === 'cancel' && ex.ok) {
       const call = id ? open.get(id) : undefined;
       if (call) finish(call, 'cancelled');
@@ -168,6 +185,7 @@ export const falWatcher: Watcher = {
     const f = failure(ex.error);
     r.status = f.status;
     r.errorType = f.errorType;
+    r.errorMessage = f.errorMessage;
     emit(r);
   },
 };
@@ -187,14 +205,15 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
     if (typeof requestId !== 'string' || !requestId) return false;
     const ok = (body as any).status === 'OK';
     const errorType = ok ? null : detailCode((body as any).payload) ?? 'error';
+    const message = ok ? null : webhookMessage(body as Record<string, any>);
     const call = open.get(requestId);
     if (call) open.delete(requestId);
     const r = call
-      ? finishOf(call.start, { requestId, status: ok ? 'ok' : 'error', errorType, units: { ...call.units } })
-      : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId, status: ok ? 'ok' : 'error', errorType });
+      ? finishOf(call.start, { requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message, units: { ...call.units } })
+      : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message });
     emit(r);
     const c = current();
-    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, taskId: r.taskId ?? c.taskId, callName: r.callName ?? c.callName }, r.project, errorType);
+    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, taskId: r.taskId ?? c.taskId, callName: r.callName ?? c.callName }, r.project, errorType, message);
     return true;
   } catch (error) {
     log.warn('could not record a fal webhook', error);
@@ -204,16 +223,19 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
 
 type Who = { userId?: string | null; taskId?: string | null; callName?: string | null };
 
-function safeSteps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null = null): void {
+function safeSteps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null = null, message: string | null = null): void {
   try {
-    steps(result, runId, who, project, errorType);
+    steps(result, runId, who, project, errorType, message);
   } catch (error) {
     log.warn('could not record the steps of a fal workflow', error);
   }
 }
 
-/** One "call" record for each step in a workflow result's `nodes`, with the run as parent. */
-function steps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null): void {
+/**
+ * One "call" record for each step in a workflow result's `nodes`, with the run as parent. errorType (and its
+ * message) is given for a failed run: it goes on the step named by node_id.
+ */
+function steps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null, message: string | null): void {
   if (!isObject(result) || typeof runId !== 'string' || !runId) return;
   const nodes = result.nodes;
   if (!isObject(nodes)) return;
@@ -222,12 +244,15 @@ function steps(result: unknown, runId: unknown, who: Who, project: string | unde
   for (const [key, node] of Object.entries(nodes)) {
     if (!isObject(node)) continue;
     const fallback = node.fallback;
-    if (isObject(fallback)) step(fallback.failed_endpoint, fallback.failed_request_id, runId, asCode(fallback.reason) ?? 'fallback', who, project);
-    step(node.endpoint, node.request_id, runId, key === failedNode ? errorType : null, who, project);
+    // The step's first model failed and another one did the step: the reason is the error type when it's a code;
+    // a sentence goes in the error message.
+    if (isObject(fallback)) step(fallback.failed_endpoint, fallback.failed_request_id, runId, asCode(fallback.reason) ?? 'fallback', who, project, errorMessage(fallback.reason));
+    const here = key === failedNode;
+    step(node.endpoint, node.request_id, runId, here ? errorType : null, who, project, here ? message : null);
   }
 }
 
-function step(endpoint: unknown, requestId: unknown, runId: string, errorType: string | null, who: Who, project: string | undefined): void {
+function step(endpoint: unknown, requestId: unknown, runId: string, errorType: string | null, who: Who, project: string | undefined, message: string | null = null): void {
   if (typeof requestId !== 'string' || !requestId) return;
   emit(
     newRecord(
@@ -237,6 +262,7 @@ function step(endpoint: unknown, requestId: unknown, runId: string, errorType: s
         requestId,
         status: errorType ? 'error' : 'ok',
         errorType,
+        errorMessage: errorType ? message : null,
         parentProvider: PROVIDER,
         parentRequestId: runId,
         userId: who.userId ?? null,

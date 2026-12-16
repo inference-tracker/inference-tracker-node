@@ -19,11 +19,11 @@ beforeAll(async () => {
     if (r.host === 'queue.fal.run') {
       const m = /^\/(.+?)\/requests\/([^/]+)(\/status)?$/.exec(path);
       if (!m && r.method === 'POST') {
-        const id = `req-${++n}`;
+        const id = `${r.json()?.prompt === 'fail' ? 'fail' : 'req'}-${++n}`;
         return { json: { request_id: id, status: 'IN_QUEUE', response_url: `https://queue.fal.run${path}/requests/${id}` }, headers: { 'x-fal-request-id': id } };
       }
       if (m && m[3]) return { json: { status: 'COMPLETED', metrics: { inference_time: 3.25 }, request_id: m[2] } };
-      if (m && m[2].includes('fail')) return { status: 422, json: { detail: [{ type: 'content_policy_violation', msg: 'no' }] }, headers: { 'x-fal-request-id': m[2] } };
+      if (m && m[2].includes('fail')) return { status: 422, json: { detail: [{ type: 'content_policy_violation', msg: 'The content  was flagged.' }] }, headers: { 'x-fal-request-id': m[2] } };
       if (m) return { json: { images: [{ url: 'https://fal.media/secret.png' }] }, headers: { 'x-fal-billable-units': '1.5', 'x-fal-request-id': m[2] } };
     }
     if (r.host === 'fal.run') return { json: { text: 'secret transcript' }, headers: { 'x-fal-request-id': 'run-1', 'x-fal-billable-units': '12' } };
@@ -75,6 +75,36 @@ describe('fal', () => {
     await expect(client.queue.result('fal-ai/veo3', { requestId: request_id.replace('req', 'fail') })).rejects.toThrow();
     // that id wasn't submitted here: nothing to finish
     expect((await records()).filter((r) => r.phase === 'finish')).toHaveLength(0);
+  });
+
+  it("records a failed result's finish with fal's error code and message", async () => {
+    const client = createFalClient();
+    const { request_id } = await tracker.context({ userId: 'u8' }, () => client.queue.submit('fal-ai/veo3', { input: { prompt: 'fail' } }));
+    await expect(client.queue.result('fal-ai/veo3', { requestId: request_id })).rejects.toThrow();
+    const finish = (await records()).find((r) => r.phase === 'finish');
+    expect(finish).toMatchObject({ 'gen_ai.response.id': request_id, status: 'error', 'error.type': 'content_policy_violation', 'error.message': 'The content was flagged.', user_id: 'u8' });
+  });
+
+  it("records a failed webhook and its workflow's steps with the error message", async () => {
+    const payload = {
+      error: { body: { detail: [{ type: 'downstream_service_error', msg: 'The upscaler ran out of memory.' }] } },
+      node_id: 'upscale',
+      nodes: {
+        image: { endpoint: 'fal-ai/flux/dev', request_id: 'step-1', fallback: { failed_endpoint: 'fal-ai/flux-pro', failed_request_id: 'step-0', reason: 'The first model timed out.' } },
+        upscale: { endpoint: 'fal-ai/esrgan', request_id: 'step-2' },
+      },
+    };
+    expect(tracker.fal.webhook({ request_id: 'run-wf', status: 'ERROR', error: 'Invalid status code: 422', payload }, { model: 'workflows/acme/upscale' })).toBe(true);
+    const recs = await records();
+    const by = (id: string) => recs.find((r) => r['gen_ai.response.id'] === id);
+    expect(by('run-wf')).toMatchObject({ phase: 'finish', status: 'error', 'error.type': 'downstream_service_error', 'error.message': 'The upscaler ran out of memory.' });
+    expect(by('step-2')).toMatchObject({ status: 'error', 'error.type': 'downstream_service_error', 'error.message': 'The upscaler ran out of memory.', parent_request_id: 'run-wf' });
+    expect(by('step-1')).toMatchObject({ status: 'ok' });
+    expect(by('step-1')).not.toHaveProperty('error.message');
+    expect(by('step-0')).toMatchObject({ status: 'error', 'error.type': 'fallback', 'error.message': 'The first model timed out.' });
+    catcher.clear();
+    tracker.fal.webhook({ request_id: 'run-x', status: 'ERROR', error: 'Invalid status code: 500', payload: null });
+    expect((await records())[0]).toMatchObject({ 'error.type': 'error', 'error.message': 'Invalid status code: 500' });
   });
 
   it('records run as one call', async () => {
