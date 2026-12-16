@@ -3,6 +3,7 @@
 // calls RunPod.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import https from 'node:https';
 import runpodSdk from 'runpod-sdk';
 import OpenAI from 'openai6';
 import * as tracker from '../src/index.js';
@@ -227,5 +228,33 @@ describe("RunPod's OpenAI-compatible route", () => {
     const [rec, ...rest] = await records();
     expect(rest).toHaveLength(0);
     expect(rec).toMatchObject({ 'gen_ai.provider.name': 'runpod', phase: 'call', 'gen_ai.request.model': 'acme/llm-8b', 'gen_ai.response.id': 'chatcmpl-rp1', user_id: 'u1', settings: { runpod_endpoint: ENDPOINT }, units: { input_tokens: 12, output_tokens: 3 } });
+  });
+});
+
+describe('over node:https (what axios uses)', () => {
+  function request(method: string, path: string, body?: unknown): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const req = https.request(`${BASE}${path}`, { method, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString())));
+      });
+      req.on('error', reject);
+      req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  }
+
+  it('records a job sent to /run, with its user, and its runsync calls', async () => {
+    await tracker.context({ userId: 'user-1', taskId: 'cover-1' }, async () => {
+      await request('POST', '/run', BODY);
+      runsync = DONE;
+      await request('POST', '/runsync', BODY);
+    });
+    const recs = await records();
+    expect(phases(recs)).toEqual([
+      ['start', ENDPOINT, expect.stringMatching(/^job-/), null, null],
+      ['call', ENDPOINT, expect.stringMatching(/^sync-job-/), 'ok', null],
+    ]);
+    expect(recs.every((r: any) => r.user_id === 'user-1' && r.task_id === 'cover-1')).toBe(true);
   });
 });
