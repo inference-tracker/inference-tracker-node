@@ -11,11 +11,13 @@
 //   the Gemini API) returns it done, with the seconds of video made (the requested length times the videos).
 //
 // Settings that change the price: resolution, length, audio, number of videos or images, image size, aspect ratio,
-// thinking budget or level; and the Google Cloud project, which is how Vertex's bill is split.
+// thinking budget or level; and the Google Cloud project, which is how Vertex's bill is split. A failed call, or a
+// failed or filtered Veo operation, carries the error's message (or the filter's reasons).
 
 import { get, num, numberish, put, type Exchange, type Watcher } from '../http/exchange.js';
 import type { Rec } from '../record.js';
-import { emit, failure, finishOf, firstCode, recordFor } from './common.js';
+import { emit, failure, finishOf, firstCode, httpMessage, recordFor } from './common.js';
+import { errorMessage } from '../record.js';
 
 export const VERTEX = 'gcp.vertex_ai';
 export const GEMINI = 'gcp.gemini';
@@ -170,27 +172,33 @@ function finishOperation(name: string, operation: any, ex: Exchange): void {
     if (length !== undefined) units.video_seconds = length * videos.length;
   }
   let errorType: string | null = null;
+  let message: string | null = null;
   const failed = get(operation, 'error');
-  if (failed) errorType = firstCode(get(failed, 'code'), get(failed, 'status')) ?? 'operation_error';
-  else if (Array.isArray(videos) && videos.length === 0) {
+  if (failed) {
+    errorType = firstCode(get(failed, 'code'), get(failed, 'status')) ?? 'operation_error';
+    message = errorMessage(get(failed, 'message'));
+  } else if (Array.isArray(videos) && videos.length === 0) {
     const filtered = get(response, 'raiMediaFilteredCount') ?? get(response, 'generateVideoResponse', 'raiMediaFilteredCount');
     errorType = filtered ? 'filtered' : 'no_video';
+    const reasons = get(response, 'raiMediaFilteredReasons') ?? get(response, 'generateVideoResponse', 'raiMediaFilteredReasons');
+    if (Array.isArray(reasons)) message = errorMessage(reasons.filter((r) => typeof r === 'string').join('; '));
   }
-  emit(finishOf(start, { requestId: name, status: errorType ? 'error' : 'ok', errorType, units }));
+  emit(finishOf(start, { requestId: name, status: errorType ? 'error' : 'ok', errorType, errorMessage: message, units }));
 }
 
 // --- the watcher ----------------------------------------------------------------------------------------
 
-function record(ex: Exchange, r: Route, answer: any, errorType: string | null, error?: unknown): void {
+function record(ex: Exchange, r: Route, answer: any, errorType: string | null, error?: unknown, message: string | null = null): void {
   const body = ex.requestJson();
   const f = error !== undefined ? failure(error) : null;
   const status = f ? f.status : errorType ? 'error' : 'ok';
+  const why = f ? f.errorMessage : errorType ? message : null;
   const place = r.project ? { gcp_project: r.project } : {};
   if (r.method === 'predictLongRunning') {
     const settings = { ...predictSettings(body, true), ...place };
     const name = typeof get(answer, 'name') === 'string' ? (get(answer, 'name') as string) : null;
     if (!name || f || errorType) {
-      emit(recordFor(ex, { provider: r.provider, model: r.model, requestId: name, status, errorType: f ? f.errorType : errorType, settings }));
+      emit(recordFor(ex, { provider: r.provider, model: r.model, requestId: name, status, errorType: f ? f.errorType : errorType, errorMessage: why, settings }));
       return;
     }
     const start = recordFor(ex, { provider: r.provider, model: r.model, phase: 'start', requestId: name, settings });
@@ -224,7 +232,7 @@ function record(ex: Exchange, r: Route, answer: any, errorType: string | null, e
     if (typeof traffic === 'string') settings.traffic_type = traffic;
     requestId = typeof get(answer, 'responseId') === 'string' ? get(answer, 'responseId') : null;
   }
-  emit(recordFor(ex, { provider: r.provider, model: r.model, requestId, status, errorType: f ? f.errorType : errorType, units, settings }));
+  emit(recordFor(ex, { provider: r.provider, model: r.model, requestId, status, errorType: f ? f.errorType : errorType, errorMessage: why, units, settings }));
 }
 
 export const googleWatcher: Watcher = {
@@ -248,13 +256,15 @@ export const googleWatcher: Watcher = {
     }
     let answer = body && typeof body === 'object' ? body : null;
     let errorType: string | null = answer && typeof answer.error_code === 'string' ? answer.error_code : null;
+    let message: string | null = errorType && typeof answer?.error_message === 'string' ? answer.error_message : null;
     if (!ex.ok) {
       errorType = firstCode(get(answer, 'error', 'status'), get(answer, 'error', 'code')) ?? `http_${ex.status}`;
+      message = httpMessage(ex, body);
       answer = null;
     } else if (Array.isArray(body)) {
       answer = body[body.length - 1]; // a stream answered as one JSON array: the last part holds the usage
     }
-    record(ex, r, answer, errorType);
+    record(ex, r, answer, errorType, undefined, message);
   },
   failed(ex) {
     const r = route(ex);

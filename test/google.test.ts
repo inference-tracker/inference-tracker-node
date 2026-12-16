@@ -62,6 +62,28 @@ describe('Vertex AI through @google/genai', () => {
   });
 });
 
+describe('failures on Vertex AI', () => {
+  it('records a refused call with its code and message', async () => {
+    const ai = new GoogleGenAI({ vertexai: true, project: 'acme-proj', location: 'global' });
+    await expect(ai.models.generateContent({ model: 'gemini-refused', contents: 'x' })).rejects.toThrow();
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'INVALID_ARGUMENT', 'error.message': 'Request contains an invalid argument.' });
+  });
+
+  it("records a filtered or failed Veo operation's finish with the reasons or the message", async () => {
+    const ai = new GoogleGenAI({ vertexai: true, project: 'acme-proj', location: 'us-central1' });
+    for (const prompt of ['blocked', 'broken']) {
+      const op = await ai.models.generateVideos({ model: 'veo-3.1-generate', prompt, config: { durationSeconds: 8 } });
+      await ai.operations.getVideosOperation({ operation: op });
+    }
+    const finishes = (await records()).filter((r) => r.phase === 'finish');
+    expect(finishes.map((r) => [r.status, r['error.type'], r['error.message']])).toEqual([
+      ['error', 'filtered', 'The prompt was blocked.'],
+      ['error', '3', 'Unsupported duration.'],
+    ]);
+  });
+});
+
 describe('the Gemini API', () => {
   it('records a stream from its last usage', async () => {
     const ai = new GoogleGenAI({ apiKey: 'fake-gemini-key' });
