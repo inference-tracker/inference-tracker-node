@@ -16,14 +16,17 @@ beforeAll(async () => {
       if (status) {
         const n = (polls.get(status[1]) ?? 0) + 1;
         polls.set(status[1], n);
-        const done = status[1].includes('nsfw') ? 'nsfw' : 'completed';
-        return { json: { request_id: status[1], status: n < 2 ? 'in_progress' : done, video: n < 2 ? undefined : { url: 'https://cdn.example/secret.mp4' } } };
+        const done = status[1].includes('nsfw') ? 'nsfw' : status[1].includes('failed') ? 'failed' : 'completed';
+        const error = done === 'failed' ? 'The generation  failed.' : undefined;
+        return { json: { request_id: status[1], status: n < 2 ? 'in_progress' : done, error, video: n < 2 || done !== 'completed' ? undefined : { url: 'https://cdn.example/secret.mp4' } } };
       }
       if (r.method === 'POST') {
-        const id = r.json().prompt === 'nsfw' ? 'hf-nsfw' : 'hf-1';
+        if (r.json().prompt === 'refused') return { status: 422, json: { detail: 'Duration must be 5 or 10.' } };
+        const id = r.json().prompt === 'nsfw' ? 'hf-nsfw' : r.json().prompt === 'failed' ? 'hf-failed' : 'hf-1';
         return { json: { request_id: id, status: 'queued', status_url: `https://api.higgsfield.ai/requests/${id}/status` } };
       }
     }
+    if (r.host === 'api.typesafe.ai' && r.path === '/v1/systemone' && r.json()?.state === 'over quota') return { status: 429, json: { error: { code: 'rate_limited', message: 'Too many requests.' } } };
     if (r.host === 'api.typesafe.ai' && r.path === '/v1/systemone') {
       return { json: { answers: { billing: { noul: 'yes', reason: 'secret' } }, model: 'systemone-1', usage: { input_tokens: 812, output_tokens: 33 } }, headers: { 'x-typesafe-request-id': 'ts-1' } };
     }
@@ -69,6 +72,14 @@ describe('Higgsfield', () => {
     const finish = (await records()).find((r) => r.phase === 'finish');
     expect(finish).toMatchObject({ status: 'error', 'error.type': 'nsfw' });
   });
+
+  it('records a failed request and a refused submit with their messages', async () => {
+    await higgsfield('soul/standard', { prompt: 'failed' });
+    await higgsfield('soul/standard', { prompt: 'refused', duration: 7 }).catch(() => undefined);
+    const recs = await records();
+    expect(recs.find((r) => r.phase === 'finish')).toMatchObject({ status: 'error', 'error.type': 'failed', 'error.message': 'The generation failed.' });
+    expect(recs.find((r) => r.phase === 'call')).toMatchObject({ status: 'error', 'error.type': 'http_422', 'error.message': 'Duration must be 5 or 10.', settings: { duration: 7 } });
+  });
 });
 
 describe('TypeSafe', () => {
@@ -78,5 +89,12 @@ describe('TypeSafe', () => {
     const [rec] = await records();
     expect(rec).toMatchObject({ 'gen_ai.provider.name': 'typesafe', 'gen_ai.request.model': 'systemone-1', 'gen_ai.response.id': 'ts-1', user_id: 'u10', call_name: 'triage', units: { input_tokens: 812, output_tokens: 33 } });
     expect(JSON.stringify(rec)).not.toContain('secret');
+  });
+
+  it('records a refused call with its code and message', async () => {
+    const client = new TypeSafeClient({ apiKey: 'ts-fake', maxRetries: 0 } as any);
+    await expect(client.systemOne({ state: 'over quota', questions: { billing: noul('Is this about billing?') } })).rejects.toThrow();
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'rate_limited', 'error.message': 'Too many requests.' });
   });
 });

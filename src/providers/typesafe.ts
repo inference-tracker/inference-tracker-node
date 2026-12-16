@@ -1,8 +1,9 @@
 // TypeSafe's API (api.typesafe.ai), whatever sends the request (@typesafe-ai/sdk, fetch): one "call" record per
-// POST /v1/systemone, with the model and the tokens the answer reports, and the x-typesafe-request-id header.
+// POST /v1/systemone, with the model and the tokens the answer reports, and the x-typesafe-request-id header. A
+// failed call carries the error's message.
 
 import { get, put, type Watcher } from '../http/exchange.js';
-import { emit, failure, firstCode, recordFor, text } from './common.js';
+import { emit, failure, firstCode, httpMessage, recordFor, text } from './common.js';
 
 export const PROVIDER = 'typesafe';
 const CALLS = /^\/v\d+\/systemone$/;
@@ -33,6 +34,7 @@ export const typesafeWatcher: Watcher = {
         requestId: ex.header('x-typesafe-request-id') ?? null,
         status: ex.ok ? 'ok' : 'error',
         errorType: ex.ok ? null : firstCode(get(body, 'error', 'code'), get(body, 'error', 'type'), get(body, 'code')) ?? `http_${ex.status}`,
+        errorMessage: httpMessage(ex, body),
         units,
         settings,
       }),
@@ -41,6 +43,6 @@ export const typesafeWatcher: Watcher = {
   failed(ex) {
     if (ex.method !== 'POST' || !CALLS.test(ex.path)) return;
     const f = failure(ex.error);
-    emit(recordFor(ex, { provider: PROVIDER, model: text(get(ex.requestJson(), 'model')) ?? null, status: f.status, errorType: f.errorType }));
+    emit(recordFor(ex, { provider: PROVIDER, model: text(get(ex.requestJson(), 'model')) ?? null, status: f.status, errorType: f.errorType, errorMessage: f.errorMessage }));
   },
 };
