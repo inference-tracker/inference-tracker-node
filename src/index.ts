@@ -6,7 +6,8 @@
 //
 //     await inferenceTracker.context({ userId: req.user.id, taskId: job.id }, () => handle(req));
 //
-// Prompts, images and outputs are never recorded. Without a key nothing is sent and nothing is read.
+// What a call was for and what it used, not its input or output; a failed call keeps its error message. Without a
+// key nothing is sent and nothing is read.
 
 import { webhook, WORKFLOW_ENVELOPE_HEADER } from './providers/fal.js';
 import { track } from './providers/claude-agent.js';

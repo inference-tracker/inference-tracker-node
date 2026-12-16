@@ -4,8 +4,9 @@ Per-user inference cost for AI apps, in Node.
 
 A small library that records each inference call (each call to an AI model) where the app makes it: who it was
 for, which provider and model, the provider's request id, the usage the answer reports, and how long it took. The
-provider's bill says how much was spent; the record says who it was for. Prompts, images, outputs and other user
-content are never recorded.
+provider's bill says how much was spent; the record says who it was for. It reads what is useful for that, not
+the whole input or output: prompts, images and outputs aren't read for their own sake. A failed call keeps its
+error message, as the provider wrote it, which may quote what was sent (a refusal can repeat the prompt).
 
 It sends the same records as the Python library, [inference-tracker](https://github.com/inference-tracker/inference-tracker),
 to the same place, with the same connection string. Early work in progress. Node 20 or newer (22.12 or newer
@@ -26,8 +27,8 @@ inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme
 ```
 
 That's all: every call to a provider below is recorded, whichever SDK makes it (openai, @anthropic-ai/sdk and
-its Bedrock and Foundry versions, @google/genai, @fal-ai/client, the Vercel AI SDK, the AWS SDK, plain `fetch`),
-wherever and whenever the client is made. Nothing to wrap.
+its Bedrock and Foundry versions, @google/genai, @fal-ai/client, runpod-sdk, the Vercel AI SDK, the AWS SDK, plain
+`fetch`), wherever and whenever the client is made. Nothing to wrap (except Modal's SDK, below).
 
 The key can only send records, so it may be written in the code of a private repo. Set `INFERENCE_TRACKER_DSN`
 to replace the whole string without changing the code (a public repo sets it there and calls `init()` with
@@ -144,6 +145,42 @@ app.post('/hooks/fal', (req, res) => {
 });
 ```
 
+### RunPod
+
+Jobs sent to serverless endpoints (`api.runpod.ai/v2/<endpoint id>/...`) are recorded by `init()`, with runpod-sdk
+(`endpoint.run`, `runSync`, `status`, `statusSync`, `stream`, `cancel`) or plain `fetch`. A job sent to `/run` is a
+start with RunPod's job id, and the status answer that says it ended (`COMPLETED`, `FAILED`, `TIMED_OUT`,
+`CANCELLED`) is the finish; `/cancel` finishes it too. A `/runsync` answered with the result is one record. The
+model is the endpoint id; the finish keeps `delay_seconds` and `execution_seconds`. A job sent from another
+process and seen ended here gets its finish here, once. Jobs answered to a webhook:
+
+```ts
+inferenceTracker.runpod.webhook(req.body);
+```
+
+In a worker of your own, `inferenceTracker.runpod.inside(job, () => work(job), { end: true })` makes the job the
+parent of the calls `work` makes, and with `end: true` records the job's end there (for jobs whose sender never
+asks how they ended). The OpenAI-compatible route (an OpenAI client with
+`baseURL: 'https://api.runpod.ai/v2/<endpoint id>/openai/v1'`) is recorded as provider `runpod`, with the model as
+sent and the endpoint id in the settings.
+
+### Modal
+
+Web endpoints (`*.modal.run`) are recorded by `init()`: one record per call, with Modal's function call id. The
+model is the host's label; name your apps once so it reads `<app>/<function>`:
+
+```ts
+inferenceTracker.modal.apps(['video-app']);
+```
+
+Modal's JavaScript SDK (`modal`) talks to Modal over gRPC, which no hook sees: wrap its functions.
+
+```ts
+const generate = await inferenceTracker.modal.fromName(modal, 'video-app', 'generate'); // or modal.track(fn, 'video-app/generate')
+await generate.remote([args]);             // one record, timing only (Modal gives no call id here)
+const call = await generate.spawn([args]); // a start with the fc- call id; call.get() or call.cancel() is the finish
+```
+
 ### The Claude Agent SDK
 
 The Agent SDK runs Claude Code in a child process, where no hook sees its calls. Wrap its `query`:
@@ -168,12 +205,21 @@ process saw the last result of. The provider comes from the child's environment 
 | fal (`fal`) | queue submit, status, result and cancel; `fal.run`; webhooks | inference seconds, billable units |
 | Higgsfield (`higgsfield`) | submit and status | none reported: the settings that set the price |
 | TypeSafe (`typesafe`) | systemOne | tokens in and out |
+| RunPod serverless (`runpod`) | `/run`, `/runsync`, status, cancel; webhooks; the OpenAI-compatible route | seconds in the queue and on a worker; tokens on the OpenAI route |
+| Modal (`modal`) | web endpoints; the JavaScript SDK's `remote()` and `spawn()` (wrapped) | time only: Modal bills machine time by app |
+| eachlabs (`eachlabs`) | prediction create and poll | cost as eachlabs reports it, billed seconds, counts of reference media |
+| Pruna (`pruna`) | prediction submit, poll, Try-Sync | none reported: the settings and counts of reference media |
 
 Settings that change the price are copied by name (resolution, duration, reasoning effort, service tier, the
 Azure resource, the AWS region, the GCP project, the first and last characters of a long API key...), never the
-call's input.
+call's whole input. A failed call has an error type (a code: `http_429`, `content_filter`, `ECONNRESET`) and an
+error message (why it failed, as the provider or the error said it, cut to 2,000 characters). A call the app
+stopped waiting for (aborted, timed out) is `cancelled`, without a message: the provider may still run and bill
+it. `inferenceTracker.errorMessage(error)` gives the same message for a record made by hand
+(`record({ ..., status: 'error', errorMessage })`).
 
 Not recorded: the Edge runtime, Vercel's AI Gateway (`model: 'openai/gpt-5'` strings without a provider package),
+the OpenAI Agents SDK's trace uploads (not calls), a RunPod pod's own address (`<pod>-<port>.proxy.runpod.net`),
 and requests made from another process (use `record()` there).
 
 ## How it works

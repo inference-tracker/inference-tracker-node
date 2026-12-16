@@ -1,6 +1,6 @@
 {
   "name": "inference-tracker-node",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Per-user inference cost for AI apps: records each AI call with the user and task it was for",
   "license": "Apache-2.0",
   "repository": {
