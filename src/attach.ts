@@ -11,6 +11,7 @@ import { googleWatcher } from './providers/google.js';
 import { higgsfieldWatcher } from './providers/higgsfield.js';
 import { modalWatcher } from './providers/modal.js';
 import { openaiWatcher } from './providers/openai.js';
+import { eachlabsWatcher, prunaWatcher } from './providers/predictions.js';
 import { runpodWatcher } from './providers/runpod.js';
 import { typesafeWatcher } from './providers/typesafe.js';
 import { state } from './state.js';
@@ -26,6 +27,8 @@ export function watchers(): void {
   addWatcher(typesafeWatcher);
   addWatcher(runpodWatcher);
   addWatcher(modalWatcher);
+  addWatcher(eachlabsWatcher);
+  addWatcher(prunaWatcher);
 }
 
 export function attach(): void {
