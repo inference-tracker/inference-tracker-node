@@ -33,6 +33,16 @@ beforeAll(async () => {
   await net.start();
   await catcher.start();
   net.route((r) => {
+    if (r.path.endsWith('/traces/ingest')) return { status: 204, json: {} };
+    if (r.path.endsWith('/responses') && r.method === 'POST' && r.json().model === 'fails-midway') {
+      return {
+        sse: [
+          { type: 'response.created', response: { id: 'resp_f', model: 'gpt-5.5', status: 'in_progress' } },
+          { type: 'response.failed', response: { id: 'resp_f', model: 'gpt-5.5', status: 'failed', error: { code: 'server_error', message: 'The model  had an error.' } } },
+        ],
+      };
+    }
+    if (r.path.endsWith('/responses') && r.method === 'POST' && r.json().model === 'gateway') return { status: 502, raw: Buffer.from('upstream connect error'), headers: { 'content-type': 'text/plain' } };
     if (r.path.endsWith('/responses') && r.method === 'POST') return { json: responsesAnswer('gpt-5.5-2026-10-01'), headers: { 'x-request-id': 'req_r' } };
     if (r.path.includes('/chat/completions') && r.method === 'POST') {
       const body = r.json();
@@ -114,12 +124,18 @@ describe.each([
     expect(rec).toMatchObject({ 'gen_ai.response.id': 'chatcmpl-s', units: { input_tokens: 11, output_tokens: 2 }, status: 'ok' });
   });
 
-  it('records a refused call with the provider code, never the message', async () => {
+  it('records a refused call with the provider code and its message', async () => {
     const client = new OpenAI({ apiKey: KEY, maxRetries: 0 });
     await expect(client.chat.completions.create({ model: 'refused', messages: [] })).rejects.toThrow();
     const [rec] = await records();
-    expect(rec).toMatchObject({ status: 'error', 'error.type': 'content_filter', 'gen_ai.request.model': 'refused' });
-    expect(JSON.stringify(rec)).not.toContain('about the prompt');
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'content_filter', 'error.message': 'about the prompt', 'gen_ai.request.model': 'refused' });
+  });
+
+  it("leaves the Agents SDK's trace uploads alone", async () => {
+    const client = new OpenAI({ apiKey: KEY });
+    await client.post('/traces/ingest', { body: { data: [{ object: 'trace', id: 'trace_1' }] } }).catch(() => undefined);
+    expect(net.seen.some((r) => r.path === '/v1/traces/ingest')).toBe(true);
+    expect(await records()).toHaveLength(0);
   });
 
   it('records embeddings with the x-request-id, and leaves files alone', async () => {
@@ -144,12 +160,41 @@ describe('Azure OpenAI with deployments in the address', () => {
 });
 
 describe('a request that gets no answer', () => {
-  it('is one record with the error code', async () => {
+  it('is one record with the error code and its message', async () => {
     net.route((r) => (r.path.includes('/hang/') ? { hangUp: true } : undefined));
     const client = new OpenAI6({ apiKey: KEY, baseURL: 'https://api.openai.com/hang/v1', maxRetries: 0 });
     await expect(client.responses.create({ model: 'gpt-5.5', input: 'x' })).rejects.toThrow();
     const [rec] = await records();
     expect(rec.status).toBe('error');
     expect(rec['error.type']).toMatch(/^[A-Za-z_]+$/);
+    expect(rec['error.message']).toEqual(expect.any(String));
+  });
+
+  it('is cancelled, without a message, when the app aborts it', async () => {
+    const controller = new AbortController();
+    const pending = fetch('https://api.openai.com/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'gpt-5.5' }), signal: controller.signal, headers: { 'content-type': 'application/json' } });
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'cancelled' });
+    expect(rec).not.toHaveProperty('error.message');
+  });
+});
+
+describe('failed answers and streams', () => {
+  it('keeps the message of a stream that failed', async () => {
+    const stream = await new OpenAI6({ apiKey: KEY }).responses.create({ model: 'fails-midway', input: 'x', stream: true });
+    for await (const _event of stream) {
+      // read to the end
+    }
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'server_error', 'error.message': 'The model had an error.', 'gen_ai.response.id': 'resp_f' });
+  });
+
+  it('keeps the text of an answer that is not JSON', async () => {
+    const r = await fetch('https://api.openai.com/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'gateway', input: 'x' }), headers: { authorization: `Bearer ${KEY}` } });
+    expect(await r.text()).toBe('upstream connect error');
+    const [rec] = await records();
+    expect(rec).toMatchObject({ status: 'error', 'error.type': 'http_502', 'error.message': 'upstream connect error' });
   });
 });

@@ -10,11 +10,14 @@
 // the usage their last event reports (a chat completions stream reports it only with
 // stream_options: { include_usage: true }, which isn't added here: it would change what the app receives).
 //
-// Not recorded: files, uploads, batches, fine-tuning, vector stores and other requests that aren't inference.
+// A failed call carries the error's message as the answer (or the stream's error event) says it.
+//
+// Not recorded: files, uploads, batches, fine-tuning, vector stores, the Agents SDK's trace uploads
+// (/v1/traces/ingest) and other requests that aren't inference.
 
 import { get, numberish, put, type Exchange, type Watcher } from '../http/exchange.js';
 import { asCode } from '../record.js';
-import { emit, failure, firstCode, keyHint, recordFor, text } from './common.js';
+import { emit, failure, firstCode, httpMessage, keyHint, recordFor, text } from './common.js';
 
 export const OPENAI = 'openai';
 export const AZURE = 'azure.ai.openai';
@@ -23,7 +26,7 @@ export const VERTEX = 'gcp.vertex_ai';
 const AZURE_HOSTS = ['.openai.azure.com', '.services.ai.azure.com', '.cognitiveservices.azure.com'];
 const NOT_CALLS = new Set([
   'files', 'uploads', 'batches', 'fine_tuning', 'vector_stores', 'containers', 'assistants', 'threads',
-  'organization', 'projects', 'evals', 'conversations', 'chatkit', 'models', 'realtime',
+  'organization', 'projects', 'evals', 'conversations', 'chatkit', 'models', 'realtime', 'traces',
 ]);
 const ENDPOINTS: Record<string, string> = { chat: 'chat', completions: 'chat', embeddings: 'embeddings', images: 'images', moderations: 'moderations' };
 export const SETTINGS = ['service_tier', 'size', 'quality', 'n', 'background', 'output_format', 'input_fidelity'] as const;
@@ -178,7 +181,7 @@ function settingsOf(body: any, place: Record<string, string>): Record<string, un
   return { ...s, ...place };
 }
 
-function record(ex: Exchange, kind: Route, answer: any, errorType: string | null, error?: unknown): void {
+function record(ex: Exchange, kind: Route, answer: any, errorType: string | null, error?: unknown, message: string | null = null): void {
   const w = where(ex);
   const body = ex.requestJson();
   let requested = text(get(body, 'model')) ?? deployment(ex);
@@ -213,6 +216,7 @@ function record(ex: Exchange, kind: Route, answer: any, errorType: string | null
       requestId,
       status: f ? f.status : errorType ? 'error' : 'ok',
       errorType: f ? f.errorType : errorType,
+      errorMessage: f ? f.errorMessage : errorType ? message : null,
       units: u,
       settings,
     }),
@@ -234,12 +238,17 @@ export const openaiWatcher: Watcher = {
     if (kind === false) return;
     let answer = body && typeof body === 'object' ? body : {};
     let errorType: string | null = null;
-    if (typeof answer.error_code === 'string') errorType = asCode(answer.error_code); // a stream that failed
+    let message: string | null = null;
+    if (typeof answer.error_code === 'string') {
+      errorType = asCode(answer.error_code); // a stream that failed
+      message = typeof answer.error_message === 'string' ? answer.error_message : null;
+    }
     if (!ex.ok) {
       errorType = firstCode(get(answer, 'error', 'code'), get(answer, 'error', 'type')) ?? `http_${ex.status}`;
+      message = httpMessage(ex, body);
       answer = {};
     }
-    record(ex, kind, answer, errorType);
+    record(ex, kind, answer, errorType, undefined, message);
   },
   failed(ex) {
     const kind = route(ex);
