@@ -19,7 +19,7 @@ import { get, headerNumber, isObject, type Exchange, type Watcher } from '../htt
 import { activeHere } from '../client.js';
 import { current } from '../context.js';
 import * as log from '../log.js';
-import { asCode, errorMessage, newRecord, type Rec } from '../record.js';
+import { asCode, errorMessage, newRecord, type Rec, type RecordInput } from '../record.js';
 import { emit, failure, finishOf, httpMessage, pick, recordFor } from './common.js';
 
 export const PROVIDER = 'fal';
@@ -110,7 +110,7 @@ function finish(call: Call, errorType: string | null, result?: unknown, message:
   if (id) open.delete(id);
   const why = errorType && errorType !== 'cancelled' ? message : null;
   emit(finishOf(call.start, { requestId: id, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: { ...call.units } }));
-  if (result !== undefined) safeSteps(result, id, { userId: call.start.userId, taskId: call.start.taskId, callName: call.start.callName }, call.start.project);
+  if (result !== undefined) safeSteps(result, id, call.start, call.start.project);
 }
 
 export const falWatcher: Watcher = {
@@ -156,7 +156,7 @@ export const falWatcher: Watcher = {
       r.errorMessage = httpMessage(ex, body);
       billable(ex, r.units);
       emit(r);
-      if (ex.ok && asksEnvelope(ex) && r.requestId) safeSteps(body, r.requestId, { userId: r.userId, taskId: r.taskId, callName: r.callName }, r.project);
+      if (ex.ok && asksEnvelope(ex) && r.requestId) safeSteps(body, r.requestId, r, r.project);
     } else if (kind === 'status') {
       const call = id ? open.get(id) : undefined;
       if (call && get(body, 'status') === 'COMPLETED') {
@@ -213,7 +213,7 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
       : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message });
     emit(r);
     const c = current();
-    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, taskId: r.taskId ?? c.taskId, callName: r.callName ?? c.callName }, r.project, errorType, message);
+    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, runId: r.runId ?? c.runId, feature: r.feature ?? c.feature, properties: r.properties ?? c.properties, callName: r.callName ?? c.callName }, r.project, errorType, message);
     return true;
   } catch (error) {
     log.warn('could not record a fal webhook', error);
@@ -221,7 +221,7 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
   }
 }
 
-type Who = { userId?: string | null; taskId?: string | null; callName?: string | null };
+type Who = Pick<RecordInput, 'userId' | 'runId' | 'feature' | 'properties' | 'callName'>;
 
 function safeSteps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null = null, message: string | null = null): void {
   try {
@@ -266,7 +266,9 @@ function step(endpoint: unknown, requestId: unknown, runId: string, errorType: s
         parentProvider: PROVIDER,
         parentRequestId: runId,
         userId: who.userId ?? null,
-        taskId: who.taskId ?? null,
+        runId: who.runId ?? null,
+        feature: who.feature ?? null,
+        properties: who.properties ?? null,
         callName: who.callName ?? null,
         code: null,
       },

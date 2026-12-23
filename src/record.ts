@@ -16,7 +16,7 @@
 
 import { randomUUID } from 'node:crypto';
 import * as code from './code.js';
-import { current, type Context } from './context.js';
+import { cleanProperties, current, type Context } from './context.js';
 
 export type Phase = 'call' | 'start' | 'finish';
 // "cancelled": the app stopped waiting (aborted, or timed out waiting) before the answer came, on a call recorded
@@ -48,7 +48,14 @@ export interface RecordInput {
   callId?: string | null;
   attempt?: number | null;
   userId?: string | null;
+  /** One use of a feature. */
+  runId?: string | null;
+  /** @deprecated Use runId. Read only when there's no runId. */
   taskId?: string | null;
+  /** What the run does for the user, e.g. "review-contract". */
+  feature?: string | null;
+  /** The app's own names and values, to group and filter by: text, numbers, true or false. */
+  properties?: Record<string, unknown> | null;
   parentProvider?: string | null;
   parentRequestId?: string | null;
   callName?: string | null;
@@ -72,6 +79,7 @@ export interface Rec extends RecordInput {
  */
 export function newRecord(input: RecordInput, ctx: Context = current(), functions?: string[] | null): Rec {
   const phase = input.phase ?? 'call';
+  const run = input.runId !== undefined ? input.runId : input.taskId !== undefined ? input.taskId : ctx.runId;
   const rec: Rec = {
     ...input,
     model: input.model ?? null,
@@ -79,7 +87,10 @@ export function newRecord(input: RecordInput, ctx: Context = current(), function
     units: input.units ?? {},
     settings: input.settings ?? {},
     userId: input.userId !== undefined ? input.userId : ctx.userId,
-    taskId: input.taskId !== undefined ? input.taskId : ctx.taskId,
+    runId: run,
+    taskId: run,
+    feature: input.feature !== undefined ? input.feature : ctx.feature,
+    properties: input.properties !== undefined ? input.properties : ctx.properties,
     parentProvider: input.parentProvider !== undefined ? input.parentProvider : ctx.parentProvider,
     parentRequestId: input.parentRequestId !== undefined ? input.parentRequestId : ctx.parentRequestId,
     callName: input.callName !== undefined ? input.callName : ctx.callName,
@@ -112,7 +123,9 @@ export function toWire(r: Rec): Record<string, unknown> {
     call_id: r.callId,
     attempt: r.attempt,
     user_id: r.userId,
-    task_id: r.taskId,
+    task_id: r.runId, // the name every server reads, older ones included
+    feature: r.feature,
+    properties: cleanProperties(r.properties),
     parent_provider: r.parentProvider,
     parent_request_id: r.parentRequestId,
     call_name: r.callName,

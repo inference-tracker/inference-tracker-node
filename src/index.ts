@@ -1,10 +1,10 @@
-// inference-tracker-node: records each AI call a Node app makes, with the user and task it was for.
+// inference-tracker-node: records each AI call a Node app makes, with the user, feature and run it was for.
 //
 //     import * as inferenceTracker from 'inference-tracker-node';
 //
 //     inferenceTracker.init('https://<key>@<host>', { environment: 'prod', repo: 'acme/photos-api' });
 //
-//     await inferenceTracker.context({ userId: req.user.id, taskId: job.id }, () => handle(req));
+//     await inferenceTracker.context({ userId: req.user.id, feature: 'review-contract', runId: job.id }, () => handle(req));
 //
 // What a call was for and what it used, not its input or output; a failed call keeps its error message. Without a
 // key nothing is sent and nothing is read.
@@ -15,7 +15,7 @@ import { apps as modalApps, fromName as modalFromName, track as modalTrack } fro
 import { inside as runpodInside, webhook as runpodWebhook } from './providers/runpod.js';
 
 export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
-export { context, current, type Context, type ContextOptions } from './context.js';
+export { context, current, type Context, type ContextOptions, type Properties } from './context.js';
 export { wrapFetch } from './http/fetch.js';
 export { errorMessage, type RecordInput, type Phase, type Status } from './record.js';
 export { VERSION } from './version.js';

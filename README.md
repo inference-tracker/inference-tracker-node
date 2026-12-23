@@ -97,16 +97,28 @@ your own SIGTERM handler if you have one.
 
 ## Who a call is for
 
-Say who the work is for where it starts. Every call inside the block, and everything it awaits, gets that user and
-task:
+Say who the work is for and what it does where it starts. Every call inside the block, and everything it awaits,
+gets them:
 
 ```ts
-await inferenceTracker.context({ userId: user.id, taskId: job.id }, () => runJob(job));
+await inferenceTracker.context({ userId: user.id, feature: 'review-contract', runId: job.id }, () => runJob(job));
 ```
 
-Blocks nest: an inner one adds to the outer one. Other values: `callName` (a short name for what the call is
+A run is one use of a feature: one contract reviewed. `feature` and `runId` are new in 0.3; before that `runId`
+was called `taskId`, which still works.
+
+Anything else worth grouping or filtering by goes in `properties`, with names you choose:
+
+```ts
+await inferenceTracker.context({ properties: { contract_type: 'NDA', pages: 12 } }, () => review(contract));
+```
+
+Values are text, numbers, true or false (up to 50, text cut to 256 characters); lists and objects are left out.
+Don't put anything secret in them.
+
+Blocks nest: an inner one adds to the outer one, properties included; the same name replaces the outer value. Other values: `callName` (a short name for what the call is
 for), and `parentProvider` with `parentRequestId` for a call made by another call (the server walks up to the
-user and task). Values longer than 256 characters are cut.
+user and run). Values longer than 256 characters are cut.
 
 The app's functions that made the call (`code.functions`, nearest first, from the stack) go with each call that
 the app awaits directly. They say where a call comes from when no user or task does.

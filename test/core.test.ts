@@ -82,6 +82,41 @@ describe('record() and context()', () => {
     expect(tracker.current().userId).toBeUndefined();
   });
 
+  it('sends the feature and properties, and the run under the name every server reads', async () => {
+    tracker.context({ userId: 'u1', feature: 'review-contract', runId: 'r1', properties: { contract_type: 'NDA', pages: 12 } }, () => {
+      tracker.context({ properties: { contract_type: 'MSA', urgent: true } }, () => tracker.record({ provider: 'openai', model: 'gpt-5' }));
+      tracker.record({ provider: 'openai', model: 'gpt-5' });
+    });
+    tracker.record({ provider: 'openai', model: 'gpt-5' });
+    await flushed();
+    const [inner, outer, bare] = catcher.records();
+    expect(inner).toMatchObject({ task_id: 'r1', feature: 'review-contract', properties: { contract_type: 'MSA', pages: 12, urgent: true } });
+    expect(outer.properties).toEqual({ contract_type: 'NDA', pages: 12 });
+    expect(inner).not.toHaveProperty('run_id');
+    for (const key of ['feature', 'properties', 'task_id']) expect(bare).not.toHaveProperty(key);
+  });
+
+  it('reads taskId as the old name of runId', () => {
+    tracker.context({ taskId: 't1' }, () => expect(tracker.current()).toMatchObject({ runId: 't1', taskId: 't1' }));
+    tracker.context({ runId: 'r2', taskId: 't2' }, () => expect(tracker.current()).toMatchObject({ runId: 'r2', taskId: 'r2' }));
+  });
+
+  it('keeps simple property values and never throws on the others', () => {
+    const id = { toString: () => 'id-1' };
+    const bad = { toString() { throw new Error('no'); } };
+    const given = { id, bad, big: 2n ** 60n, at: new Date(0), score: 0.5, off: false, long: 'x'.repeat(1000), none: null, blank: ' ', nan: NaN, list: [1], object: { a: 1 }, fn: () => 1 };
+    tracker.context({ properties: given }, () => {
+      expect(tracker.current().properties).toEqual({ id: 'id-1', big: String(2n ** 60n), at: '1970-01-01T00:00:00.000Z', score: 0.5, off: false, long: 'x'.repeat(256) });
+    });
+    tracker.context({ userId: 'u1', properties: 'no' as any }, () => {
+      expect(tracker.current().userId).toBe('u1');
+      expect(tracker.current().properties).toBeUndefined();
+    });
+    tracker.context({ properties: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`p${i}`, i])) }, () => {
+      expect(Object.keys(tracker.current().properties!)).toHaveLength(50);
+    });
+  });
+
   it('trims long values and ignores empty ones', () => {
     tracker.context({ userId: 'x'.repeat(1000), taskId: '' }, () => {
       expect(tracker.current().userId).toHaveLength(256);

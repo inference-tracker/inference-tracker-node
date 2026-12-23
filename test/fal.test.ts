@@ -48,12 +48,12 @@ async function records() {
 describe('fal', () => {
   it('records subscribe as a start and a finish with the inference time and billable units', async () => {
     const client = createFalClient();
-    await tracker.context({ userId: 'u5', taskId: 'gen-1' }, () => client.subscribe('fal-ai/flux/dev', { input: { prompt: 'secret', image_size: 'square_hd', num_images: 2 }, pollInterval: 10 }));
+    await tracker.context({ userId: 'u5', runId: 'gen-1', feature: 'poster', properties: { plan: 'pro' } }, () => client.subscribe('fal-ai/flux/dev', { input: { prompt: 'secret', image_size: 'square_hd', num_images: 2 }, pollInterval: 10 }));
     const recs = await records();
     const start = recs.find((r) => r.phase === 'start');
     const finish = recs.find((r) => r.phase === 'finish');
     expect(start).toMatchObject({ 'gen_ai.provider.name': 'fal', 'gen_ai.request.model': 'fal-ai/flux/dev', user_id: 'u5', task_id: 'gen-1', settings: { image_size: 'square_hd', num_images: 2 } });
-    expect(finish).toMatchObject({ 'gen_ai.response.id': start!['gen_ai.response.id'], status: 'ok', user_id: 'u5', units: { inference_seconds: 3.25, billable_units: 1.5 } });
+    expect(finish).toMatchObject({ 'gen_ai.response.id': start!['gen_ai.response.id'], status: 'ok', user_id: 'u5', task_id: 'gen-1', feature: 'poster', properties: { plan: 'pro' }, units: { inference_seconds: 3.25, billable_units: 1.5 } });
     expect(JSON.stringify(recs)).not.toContain('secret');
   });
 
@@ -94,12 +94,12 @@ describe('fal', () => {
         upscale: { endpoint: 'fal-ai/esrgan', request_id: 'step-2' },
       },
     };
-    expect(tracker.fal.webhook({ request_id: 'run-wf', status: 'ERROR', error: 'Invalid status code: 422', payload }, { model: 'workflows/acme/upscale' })).toBe(true);
+    expect(tracker.context({ runId: 'r1', feature: 'poster', properties: { plan: 'pro' } }, () => tracker.fal.webhook({ request_id: 'run-wf', status: 'ERROR', error: 'Invalid status code: 422', payload }, { model: 'workflows/acme/upscale' }))).toBe(true);
     const recs = await records();
     const by = (id: string) => recs.find((r) => r['gen_ai.response.id'] === id);
     expect(by('run-wf')).toMatchObject({ phase: 'finish', status: 'error', 'error.type': 'downstream_service_error', 'error.message': 'The upscaler ran out of memory.' });
     expect(by('step-2')).toMatchObject({ status: 'error', 'error.type': 'downstream_service_error', 'error.message': 'The upscaler ran out of memory.', parent_request_id: 'run-wf' });
-    expect(by('step-1')).toMatchObject({ status: 'ok' });
+    expect(by('step-1')).toMatchObject({ status: 'ok', task_id: 'r1', feature: 'poster', properties: { plan: 'pro' } });
     expect(by('step-1')).not.toHaveProperty('error.message');
     expect(by('step-0')).toMatchObject({ status: 'error', 'error.type': 'fallback', 'error.message': 'The first model timed out.' });
     catcher.clear();
