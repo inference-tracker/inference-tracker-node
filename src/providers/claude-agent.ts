@@ -34,6 +34,10 @@ const PROVIDERS: Record<string, string> = { bedrock: BEDROCK, firstParty: ANTHRO
 const lastTotals = new Map<string, Record<string, Usage>>();
 const MAX_SESSIONS = 5000;
 
+// One name for a model's spellings. On Bedrock and Vertex the totals name what was asked for
+// ("eu.anthropic.claude-opus-4-5-20251101-v1:0"), the round trips what answered ("claude-opus-4-5-20251101").
+const plain = (model: string) => model.toLowerCase().replace(/^.*anthropic\./, '').replace(/\[.*\]$/, '').replace(/-v\d+(:\d+)?$/, '').replace(/[-@]\d{8}$/, '');
+
 interface Where {
   provider: string;
   place: Record<string, string>;
@@ -111,13 +115,13 @@ class Turn {
     const units = anthropicUnits({ usage: turn.usage });
     const model = turn.model ?? this.requestedModel ?? null;
     if (model) {
-      const c = this.covered.get(model) ?? { ...ZERO };
+      const c = this.covered.get(plain(model)) ?? { ...ZERO };
       c.inputTokens += num(turn.usage.input_tokens) ?? 0;
       c.outputTokens += num(turn.usage.output_tokens) ?? 0;
       c.cacheReadInputTokens += num(turn.usage.cache_read_input_tokens) ?? 0;
       c.cacheCreationInputTokens += num(turn.usage.cache_creation_input_tokens) ?? 0;
       c.webSearchRequests += num(get(turn.usage, 'server_tool_use', 'web_search_requests')) ?? 0;
-      this.covered.set(model, c);
+      this.covered.set(plain(model), c);
     }
     emit(
       newRecord(
@@ -153,7 +157,7 @@ class Turn {
     }
     for (const [model, total] of Object.entries(totals as Record<string, any>)) {
       const start = before?.[model] ?? ZERO;
-      const seen = this.covered.get(model) ?? ZERO;
+      const seen = this.covered.get(plain(model)) ?? ZERO;
       const left = (field: keyof Usage) => Math.max(0, (num(total[field]) ?? 0) - (num(start[field]) ?? 0) - seen[field]);
       const input = left('inputTokens');
       const output = left('outputTokens');

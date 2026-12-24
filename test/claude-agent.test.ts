@@ -57,6 +57,16 @@ describe('the Claude Agent SDK', () => {
     expect(JSON.stringify(recs)).not.toContain('secret');
   });
 
+  it('knows a model by its Bedrock name too, so its calls aren\'t counted again in the totals', async () => {
+    const messages = [
+      ...roundTrip('msg_1', 'claude-opus-5-5', 10, 5000, 300),
+      { type: 'result', session_id: 's5', modelUsage: { 'eu.anthropic.claude-opus-5-5': usage({ inputTokens: 10, cacheReadInputTokens: 5000, outputTokens: 300 }) } },
+    ];
+    const query = tracker.claudeAgent.track(fakeQuery(messages));
+    for await (const _m of query({ prompt: 'x', options: { includePartialMessages: true, env: { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-central-1' } } }));
+    expect((await records()).map((r) => r['gen_ai.response.id'])).toEqual(['msg_1']);
+  });
+
   it('takes a resumed session\'s totals from where its last result left them', async () => {
     const first = [{ type: 'result', session_id: 's2', modelUsage: { 'claude-opus-5-5': usage({ inputTokens: 100, outputTokens: 10 }) } }];
     const second = [{ type: 'result', session_id: 's2', modelUsage: { 'claude-opus-5-5': usage({ inputTokens: 250, outputTokens: 30 }) } }];
