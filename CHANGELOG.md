@@ -2,8 +2,8 @@
 
 ## 0.3.0
 
-- `context()` takes `runId` (`taskId` still works), `feature` and the app's own `properties`; and `customerId` and
-  `groupId` for the company or team a user belongs to.
+- `context()` takes `runId` (`taskId` still works), `feature` and the app's own `properties`; and `customerId`,
+  the company a user belongs to, and `groupId`, the longer job or conversation a run is part of.
 - `node --import inference-tracker-node/start` turns tracking on with no line in the app. It reads
   `INFERENCE_TRACKER_DSN`, and does nothing without it.
 - `express()`, `hono()` and `route()` give every request a run of its own and its signed-in user; `setUser()` says who

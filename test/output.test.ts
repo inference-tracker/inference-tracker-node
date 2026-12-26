@@ -34,7 +34,7 @@ describe('output()', () => {
     });
     expect(await tracker.flush(5)).toBe(true);
     expect(sent.map((s) => [s.url, s.key])).toEqual([['https://ingest.acme.test/api/outputs', 'k'], ['https://ingest.acme.test/api/outputs', 'k']]);
-    expect(sent[0].body).toEqual({ run_id: 'r1', output: 'photo_2', type: 'image', url: 'https://cdn.acme.test/2.png?sig=1', delivered: true, created_at: expect.any(Number) });
+    expect(sent[0].body).toEqual({ run_id: 'r1', output: 'photo_2', type: 'image', url: 'https://cdn.acme.test/2.png?sig=1', created_at: expect.any(Number) });
     expect(sent[1].body).toEqual({ run_id: 'r1', output: 'answer', type: 'text', text: 'Done', delivered: false, created_at: 1796119200 });
   });
 
@@ -48,6 +48,32 @@ describe('output()', () => {
     expect(sent.map((s) => s.body.output)).toEqual(['b', 'c']);
     expect(sent[0].body.url).toBeUndefined();
     expect(sent[1].body.type).toBe('file');
+  });
+
+  it("says only what's known: the server keeps what's left out, and refuses a file that is also a text", async () => {
+    start();
+    tracker.context({ runId: 'r1' }, () => {
+      tracker.output('a', { delivered: true });
+      tracker.output(undefined, { delivered: false });
+      tracker.output('b', { url: 'https://cdn.acme.test/b' });
+      tracker.output('c', { type: 'image', url: 'https://cdn.acme.test/c', text: 'A cat' });
+      tracker.output('d', { url: '' });
+      tracker.output('e', { text: '', createdAt: NaN });
+      tracker.output('f', { type: 'image', text: 'A cat' });
+      tracker.output('nothing');
+    });
+    await tracker.flush(5);
+    expect(sent.map(({ body: { run_id: _run, created_at: _at, ...rest } }) => rest)).toEqual([
+      { output: 'a', delivered: true },
+      { delivered: false },
+      { output: 'b', type: 'file', url: 'https://cdn.acme.test/b' },
+      { output: 'c', type: 'image', url: 'https://cdn.acme.test/c' },
+      { output: 'd', url: '' },
+      { output: 'e', type: 'text', text: '' },
+      { output: 'f', type: 'image' },
+    ]);
+    expect(sent.every((s) => s.body.created_at > 1e9)).toBe(true);
+    expect(lines.join()).toContain('needs a url');
   });
 
   it('is kept for later when the server is busy, and dropped when refused', async () => {

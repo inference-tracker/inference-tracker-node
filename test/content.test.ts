@@ -8,6 +8,7 @@ import OpenAI from 'openai';
 import OpenAI6 from 'openai6';
 import * as tracker from '../src/index.js';
 import { keep, LIMIT, size } from '../src/content.js';
+import { parseJson } from '../src/http/exchange.js';
 import { Client } from '../src/sender.js';
 import { newRecord } from '../src/record.js';
 import { Catcher, FakeNetwork, settle } from './harness.js';
@@ -72,6 +73,18 @@ async function records() {
 
 describe('content on a record', () => {
   const messages = [{ role: 'user' as const, content: 'Merhaba' }];
+
+  it('keeps the words near a file, and words without spaces', () => {
+    const short = 'AAAA'.repeat(30);
+    expect(keep(`Look: data:image/png;base64,${short} what is this?`)).toBe('Look: [file left out: image/png, 90 bytes] what is this?');
+    const words = ['apple', 'banana', 'cherry'].join('\n').concat('\n').repeat(40);
+    expect(keep(words)).toBe(words);
+    // A big body, read with its media cut out: a long text in a language without spaces isn't media.
+    const text = '東京の天気は晴れです。'.repeat(400);
+    const body = parseJson(JSON.stringify({ text, image: `data:image/png;base64,${PNG}` }));
+    expect(body.text).toBe(text);
+    expect(body.image).toMatch(/^\[file left out: image\/png, \d+ bytes\]$/);
+  });
 
   it('OpenAI: chat, streamed or not, responses, images; never a header', async () => {
     const client = new OpenAI6({ apiKey: KEY, defaultHeaders: { 'x-secret': 'no' } });

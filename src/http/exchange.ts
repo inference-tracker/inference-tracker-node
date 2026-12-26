@@ -55,7 +55,8 @@ export interface Watcher {
 
 const BIG = 256 * 1024;
 const LONG_STRING = /"(?:[^"\\]){2048,}"/g; // a long string without escapes: base64 media, mostly
-const LONG_WORD = /"([^"\\\s]{2048,})"/g; // one without a space either: media, never a text
+// One in base64, alone or as a data: address: media. Not only "without a space": Chinese and Japanese have none.
+const LONG_WORD = /"((?:data:[^",\\\s]{0,200},)?[A-Za-z0-9+/_=-]{2048,})"/g;
 const MAX_JSON = 32 * 1024 * 1024;
 
 /** JSON text parsed, with long strings cut out first when it's big, so a request with media costs little. */

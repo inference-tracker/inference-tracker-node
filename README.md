@@ -154,7 +154,7 @@ export const POST = inferenceTracker.route(handler, { user: async () => (await a
 ```
 
 `customerId` is the company or account the user belongs to; `context({ customerId, groupId })` takes it too, with
-`groupId` for a team inside it.
+`groupId` for the longer job or conversation the run is part of.
 
 A route names its feature. Without one its calls have none: a name is never made up from the address.
 
@@ -169,14 +169,15 @@ host freezes the function: with the host's `waitUntil()` on Vercel, else before 
 ## What a run made
 
 ```ts
-inferenceTracker.output('photo_2', { type: 'image', url: photo.url });
+inferenceTracker.output('photo_2', { type: 'image', url: photo.url, delivered: true });
 inferenceTracker.output('answer', { text: answer });
 inferenceTracker.output('photo_3', { type: 'image', url: photo.url, delivered: false }); // made, but never shown
 ```
 
 The first argument is your own id for the result, one that never changes. The run is the current one, or `runId`.
 `type` is `text`, `image`, `video`, `audio` or `file`. A file is its address (`https://`, up to 4,000 characters),
-never its bytes; a text keeps up to 64 KB. `createdAt` is a `Date`, or seconds since 1970.
+never its bytes; a text is sent up to 64 KB. `delivered` says whether it reached the user: leave it out if the app can't
+tell. Sending again for the same id updates it: what's left out stays. `createdAt` is a `Date`, or seconds since 1970.
 
 ## What was sent and what came back
 

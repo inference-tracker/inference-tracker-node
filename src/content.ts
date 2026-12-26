@@ -21,7 +21,8 @@ const MAX_DEPTH = 24;
 const MAX_ITEMS = 2000; // of one list or object
 const MAX_NUMBERS = 64; // a longer list of numbers is an embedding or audio samples: only its length is kept
 
-const DATA_URL = /data:([\w.+-]+\/[\w.+-]+)?(?:;[\w=.+-]+)*;base64,([A-Za-z0-9+/_=\s-]*)/g;
+// Its letters, over several lines when it was wrapped; the words after it stay.
+const DATA_URL = /data:([\w.+-]+\/[\w.+-]+)?(?:;[\w=.+-]+)*;base64,([A-Za-z0-9+/_=-]*(?:\r?\n[A-Za-z0-9+/_=-]{40,})*)/g;
 const BASE64 = /^[A-Za-z0-9+/_\s-]+={0,2}\s*$/;
 const BASE64_FROM = 512; // characters without a space that are still text (a long address, an id) stay
 // A field with a key or password in it, whatever its case and separators. Not "max_tokens" or "tokens".
@@ -107,7 +108,9 @@ function fields(value: Record<string, any>, depth: number, above: Set<object>): 
 }
 
 function words(value: string): string {
-  if (value.length >= BASE64_FROM && !value.slice(0, BASE64_FROM).includes(' ') && BASE64.test(value)) return note(undefined, (value.length * 3) / 4);
+  const start = value.slice(0, BASE64_FROM);
+  // Wrapped base64 has long lines: a list of short words, one a line, is a text.
+  if (value.length >= BASE64_FROM && !start.includes(' ') && !start.slice(0, 40).includes('\n') && BASE64.test(value)) return note(undefined, (value.length * 3) / 4);
   let text = value;
   if (text.includes('base64,')) text = text.replace(DATA_URL, (_all, kind, data) => note(kind, (data.length * 3) / 4));
   if (text.includes('://')) text = text.replace(KEY_IN_ADDRESS, `$1${REMOVED}`);
