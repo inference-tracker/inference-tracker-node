@@ -15,6 +15,7 @@ import { Catcher, FakeNetwork, settle } from './harness.js';
 const net = new FakeNetwork();
 const catcher = new Catcher();
 const PNG = Buffer.concat([Buffer.from('\x89PNG'), Buffer.alloc(1_500_000, 'x')]).toString('base64');
+const PICTURE = `[file left out: image/png, ${Math.round((PNG.length * 3) / 4)} bytes]`;
 const KEY = `sk-proj-${'a1B2'.repeat(10)}`;
 
 const usage = { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 };
@@ -85,14 +86,14 @@ describe('content on a record', () => {
     expect(streamed.output).toEqual({ choices: [{ index: 0, content: 'Hello', tool_calls: [{ name: 'f', arguments: '{"a":1}' }], finish_reason: 'stop' }] });
     expect(response.output).toEqual([{ type: 'message', content: [{ type: 'output_text', text: 'Hello' }] }]);
     expect(streamedResponse.output).toEqual(response.output);
-    expect(image.output).toEqual({ data: [{ b64_json: '[file, 1.5 MB]' }] });
+    expect(image.output).toEqual({ data: [{ b64_json: PICTURE.replace('image/png', 'unknown type') }] });
     expect(JSON.stringify(catcher.batches)).not.toMatch(/x-secret|sk-proj-a1B2a1B2a/);
   });
 
   it('is there for node:http too (openai 4)', async () => {
     await new OpenAI({ apiKey: KEY }).chat.completions.create({ model: 'gpt-6.1', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${PNG}` } }] }] });
     const [r] = await records();
-    expect(r.input).toEqual({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: '[image/png, 1.5 MB]' } }] }] });
+    expect(r.input).toEqual({ messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: PICTURE } }] }] });
   });
 
   it('Anthropic, Gemini and fal', async () => {
@@ -102,7 +103,7 @@ describe('content on a record', () => {
     falClient.config({ credentials: 'key' });
     await falClient.subscribe('fal-ai/flux/dev', { input: { prompt: 'a cat' }, pollInterval: 5 } as never);
     const [claude, gemini, start, finish] = await records();
-    expect(claude.input.messages[0].content[0].source).toEqual({ type: 'base64', media_type: 'image/png', data: '[image/png, 1.5 MB]' });
+    expect(claude.input.messages[0].content[0].source).toEqual({ type: 'base64', media_type: 'image/png', data: PICTURE });
     expect(claude.output).toEqual({ content: [{ type: 'text', text: 'Hello' }, { type: 'tool_use', id: 't1', name: 'f', input: '{"city":"Izmir"}' }], stop_reason: 'tool_use' });
     expect(gemini.output).toEqual({ candidates: [{ content: { role: 'model', parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] });
     expect(start).toMatchObject({ phase: 'start', input: { prompt: 'a cat' } });
@@ -112,7 +113,7 @@ describe('content on a record', () => {
 
   it('a call recorded by hand', async () => {
     tracker.record({ provider: 'x', model: 'm', status: 'ok', input: { prompt: 'Hi', apiKey: 'abc' }, output: 'Hello' });
-    expect((await records())[0]).toMatchObject({ input: { prompt: 'Hi', apiKey: '[removed]' }, output: 'Hello' });
+    expect((await records())[0]).toMatchObject({ input: { prompt: 'Hi', apiKey: '[key left out]' }, output: 'Hello' });
   });
 });
 
@@ -142,7 +143,7 @@ describe('keep()', () => {
         openaiApiKey: 'abc',
         config: { password: 'hunter2', max_tokens: 100, keywords: ['a'] },
         prompt: `Use ${KEY} and Bearer ${'t'.repeat(30)} please`,
-        url: 'https://bucket.acme.test/a.png?X-Amz-Credential=AKIA&X-Amz-Signature=abc&w=1',
+        url: 'https://bucket.acme.test/a.png?X-Amz-Signature=abc&w=1 https://api.acme.test/a?api_key=abcdef&w=1',
         plain: 'https://cdn.acme.test/a.png?w=200',
         file: Buffer.alloc(20_000),
         blob: new Blob(['x'.repeat(3000)], { type: 'audio/mpeg' }),
@@ -150,15 +151,15 @@ describe('keep()', () => {
         when: new Date(0),
       }),
     ).toEqual({
-      api_key: '[removed]',
-      openaiApiKey: '[removed]',
-      config: { password: '[removed]', max_tokens: 100, keywords: ['a'] },
-      prompt: 'Use [removed] and [removed] please',
-      url: 'https://bucket.acme.test/a.png',
+      api_key: '[key left out]',
+      openaiApiKey: '[key left out]',
+      config: { password: '[key left out]', max_tokens: 100, keywords: ['a'] },
+      prompt: 'Use [key left out] and [key left out] please',
+      url: 'https://bucket.acme.test/a.png?X-Amz-Signature=abc&w=1 https://api.acme.test/a?api_key=[key left out]&w=1',
       plain: 'https://cdn.acme.test/a.png?w=200',
-      file: '[file, 20 KB]',
-      blob: '[audio/mpeg, 3 KB]',
-      embedding: '[1,536 numbers]',
+      file: '[file left out: unknown type, 20000 bytes]',
+      blob: '[file left out: audio/mpeg, 3000 bytes]',
+      embedding: '[1536 numbers left out]',
       when: '1970-01-01T00:00:00.000Z',
     });
   });
@@ -167,7 +168,7 @@ describe('keep()', () => {
     const kept = keep({ system: 'so '.repeat(70_000), question: 'What is this?' }) as any;
     expect(size(kept)).toBeLessThanOrEqual(LIMIT);
     expect(kept.question).toBe('What is this?');
-    expect(kept.system).toMatch(/more characters\]$/);
+    expect(kept.system).toContain('\n[194000 characters left out]\n');
     const many = keep(Array.from({ length: 5000 }, (_, i) => ({ role: 'user', content: `message ${i} ${'word '.repeat(20)}` }))) as any[];
     expect(size(many)).toBeLessThanOrEqual(LIMIT);
     expect(many[0].content).toMatch(/^message 0/);

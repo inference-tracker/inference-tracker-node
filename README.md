@@ -9,7 +9,7 @@ the whole input or output: prompts, images and outputs aren't read for their own
 error message, as the provider wrote it, which may quote what was sent (a refusal can repeat the prompt).
 
 It sends the same records as the Python library, [inference-tracker](https://github.com/inference-tracker/inference-tracker),
-to the same place, with the same connection string. Early work in progress. Node 20 or newer (22.12 or newer
+to the same place, with the same connection string. Node 20 or newer (22.12 or newer
 for everything below), no other packages needed.
 
 ## Setup
@@ -44,7 +44,7 @@ the repo (`owner/name`, the GitHub repository this code lives in) when they aren
 - **A server (Express, Fastify, Nest, Cloud Run, a worker):** the first line of the entry file. In CommonJS
   output (tsc with `"module": "commonjs"`), a first `import './tracking'` that calls `init()` runs before the
   imports after it. In ESM, imports run before the file's own code, so put `init()` in its own module and import
-  it first, or start Node with `--import ./tracking.js`.
+  it first, or start Node with `--import` (below), with no line in the app.
 - **Next.js:** in `instrumentation.ts`:
 
   ```ts
@@ -57,6 +57,16 @@ the repo (`owner/name`, the GitHub repository this code lives in) when they aren
   ```
 
   The Edge runtime isn't recorded.
+
+### With no line in the app
+
+```
+INFERENCE_TRACKER_DSN="https://<key>@<host>" node --import inference-tracker-node/start server.js
+```
+
+It's `init()` with what the environment says, before the app's first line. Where the command isn't yours to change,
+set `NODE_OPTIONS="--import inference-tracker-node/start"`. `--require inference-tracker-node/start` does the same
+for CommonJS. Without `INFERENCE_TRACKER_DSN` nothing is turned on, and the app starts whatever happens there.
 
 A client made before `init()` (an SDK client made at import, fal's default client) is still recorded: its
 requests are seen through Node's own diagnostics channels. On Node 22 those don't show `fetch`'s answer, so such
@@ -121,7 +131,65 @@ for), and `parentProvider` with `parentRequestId` for a call made by another cal
 user and run). Values longer than 256 characters are cut.
 
 The app's functions that made the call (`code.functions`, nearest first, from the stack) go with each call that
-the app awaits directly. They say where a call comes from when no user or task does.
+the app awaits directly. They say where a call comes from when no user or run does.
+
+### The user, from sign-in
+
+In a web app, one line gives every request a run of its own and its signed-in user:
+
+```ts
+app.use(inferenceTracker.express());                       // Express 4 and 5, before the routes
+app.use(inferenceTracker.hono());                          // Hono
+export const POST = inferenceTracker.route(handler);       // a Next.js route handler, or any function
+```
+
+The user is who the framework says is signed in: `req.user`, `req.auth` or the session's user in Express,
+`c.get('user')` or the JWT's `sub` in Hono. It's read when the first call is made, so it doesn't matter which comes
+first. Where that isn't enough, say it where sign-in is checked, or pass a function given the request (it may be async):
+
+```ts
+inferenceTracker.setUser(user.id, { customerId: user.organizationId });
+
+export const POST = inferenceTracker.route(handler, { user: async () => (await auth())?.userId });
+```
+
+`customerId` is the company or account the user belongs to; `context({ customerId, groupId })` takes it too, with
+`groupId` for a team inside it.
+
+A route names its feature. Without one its calls have none: a name is never made up from the address.
+
+```ts
+app.post('/contracts/:id/review', inferenceTracker.express({ feature: 'review-contract' }), review);
+export const POST = inferenceTracker.route(review, { feature: 'review-contract' });
+```
+
+What `context()` sets inside a request wins over the request's. `route()` also sends the records in time where the
+host freezes the function: with the host's `waitUntil()` on Vercel, else before the answer with `background: false`.
+
+## What a run made
+
+```ts
+inferenceTracker.output('photo_2', { type: 'image', url: photo.url });
+inferenceTracker.output('answer', { text: answer });
+inferenceTracker.output('photo_3', { type: 'image', url: photo.url, delivered: false }); // made, but never shown
+```
+
+The first argument is your own id for the result, one that never changes. The run is the current one, or `runId`.
+`type` is `text`, `image`, `video`, `audio` or `file`. A file is its address (`https://`, up to 4,000 characters),
+never its bytes; a text keeps up to 64 KB. `createdAt` is a `Date`, or seconds since 1970.
+
+## What was sent and what came back
+
+Off by default. To keep each call's input and output on its record:
+
+```ts
+init(DSN, { content: true }); // or INFERENCE_TRACKER_CONTENT=1
+```
+
+`INFERENCE_TRACKER_CONTENT=0` turns it off again whatever the code says. Each side is kept up to 64 KB, the longest
+texts losing their middle first. Files are left out, with a note of their type and size
+(`[file left out: image/png, 1200000 bytes]`). Headers are never read, and keys and passwords are taken out. A record
+written to the log because it couldn't be sent has no content.
 
 ## Two projects in one app
 
@@ -212,7 +280,7 @@ process saw the last result of. The provider comes from the child's environment 
 | Provider | Calls | Usage |
 | --- | --- | --- |
 | OpenAI, Azure OpenAI (`openai`, `azure.ai.openai`) | Responses, Chat Completions, Embeddings, Images (also on Vertex's OpenAI-compatible endpoint) | tokens in and out by kind, cached, reasoning, images |
-| Anthropic's API, Bedrock, Claude on Foundry and Vertex (`anthropic`, `aws.bedrock`, `azure.ai.openai`, `gcp.vertex_ai`) | Messages, Bedrock InvokeModel and Converse, streamed or not | all of the input, cache reads and writes (1-hour writes apart), output, web searches |
+| Anthropic's API (also through AWS and Google Cloud), Bedrock, Claude on Foundry and Vertex (`anthropic`, `aws.bedrock`, `azure.ai.openai`, `gcp.vertex_ai`) | Messages, streamed or not; message batches, one record per message when the app reads the results; Bedrock InvokeModel and Converse | all of the input, cache reads and writes (1-hour writes apart), output, web searches |
 | Gemini on Vertex and the Gemini API (`gcp.vertex_ai`, `gcp.gemini`) | generateContent, streams, embeddings, Imagen, Veo | tokens by kind (text, image, audio, video), thinking, images, videos and seconds of video |
 | fal (`fal`) | queue submit, status, result and cancel; `fal.run`; webhooks | inference seconds, billable units |
 | Higgsfield (`higgsfield`) | submit and status | none reported: the settings that set the price |
@@ -224,7 +292,7 @@ process saw the last result of. The provider comes from the child's environment 
 
 Settings that change the price are copied by name (resolution, duration, reasoning effort, service tier, the
 Azure resource, the AWS region, the GCP project, the first and last characters of a long API key...), never the
-call's whole input. A failed call has an error type (a code: `http_429`, `content_filter`, `ECONNRESET`) and an
+call's whole input unless the app asks for content (above). A failed call has an error type (a code: `http_429`, `content_filter`, `ECONNRESET`) and an
 error message (why it failed, as the provider or the error said it, cut to 2,000 characters). A call the app
 stopped waiting for (aborted, timed out) is `cancelled`, without a message: the provider may still run and bill
 it. `inferenceTracker.errorMessage(error)` gives the same message for a record made by hand
@@ -248,8 +316,7 @@ byte as before, in the same order and at the same time. Nothing the library does
 failure is a line in the log and a missing record.
 
 Patching SDK classes breaks when a bundler or package manager makes two copies of an SDK; OpenTelemetry
-instrumentation needs its own setup and records prompts unless told not to; loader hooks need a flag on the
-command line. HTTP is the one place every SDK goes through.
+instrumentation needs its own setup and records prompts unless told not to. HTTP is the one place every SDK goes through.
 
 ## License
 

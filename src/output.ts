@@ -15,7 +15,7 @@ import * as log from './log.js';
 
 export const TYPES = ['text', 'image', 'video', 'audio', 'file'] as const;
 export type OutputType = (typeof TYPES)[number];
-const MAX_URL = 2000;
+const MAX_URL = 4000;
 
 export interface OutputOptions {
   /** "text" when left out and there's a text, else "file". */
@@ -49,7 +49,7 @@ export function output(id?: unknown, options: OutputOptions = {}): void {
       run_id: run,
       output: short(id),
       type: known ? type : type === undefined && text !== undefined ? 'text' : 'file',
-      url: typeof url === 'string' && /^https?:\/\//i.test(url.trim()) && url.length <= MAX_URL ? url.trim() : undefined,
+      url: typeof url === 'string' && /^https:\/\//i.test(url.trim()) && url.length <= MAX_URL ? url.trim() : undefined,
       text: text === undefined || text === null ? undefined : keep(String(text)),
       delivered: delivered !== false,
       created_at: typeof made === 'number' && Number.isFinite(made) ? made : Date.now() / 1000,
