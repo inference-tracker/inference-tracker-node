@@ -2,7 +2,9 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import * as tracker from '../src/index.js';
-import type { PostResult } from '../src/sender.js';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { post, type PostResult } from '../src/sender.js';
 
 const sent: { url: string; key: string; body: any }[] = [];
 let answers: PostResult[] = [];
@@ -84,6 +86,23 @@ describe('output()', () => {
     expect(await tracker.flush(5)).toBe(true);
     expect(sent).toHaveLength(2);
     expect(lines.join()).toContain('an output was refused (HTTP 404)');
+  });
+
+  it('goes as plain JSON, a batch gzipped', async () => {
+    const got: [unknown, string][] = [];
+    const server = http.createServer(async (req, res) => {
+      const parts: Buffer[] = [];
+      for await (const c of req) parts.push(c as Buffer);
+      got.push([req.headers['content-encoding'], Buffer.concat(parts).toString()]);
+      res.end('{}');
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    await post(url, 'k', { run_id: 'r1', text: 'Hi' }, 5);
+    await post(url, 'k', { records: [] }, 5);
+    server.close();
+    expect(got[0]).toEqual([undefined, '{"run_id":"r1","text":"Hi"}']);
+    expect(got[1][0]).toBe('gzip');
   });
 
   it("goes with its project's key", async () => {

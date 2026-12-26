@@ -400,17 +400,18 @@ async function raceUntil(p: Promise<unknown>, deadline: number): Promise<void> {
   if (timer) clearTimeout(timer);
 }
 
-/** One POST of a batch, gzipped, with the fetch init() found (never the app's wrapped one), and what it means. */
+/** One POST of a batch (gzipped) or an output (/api/outputs reads plain JSON), with the fetch init() found (never the app's wrapped one), and what it means. */
 export const post: Post = async (url, key, body, timeoutS) => {
   const s = state();
   const send = s.originalFetch ?? globalThis.fetch;
   try {
-    const data = gzipSync(Buffer.from(JSON.stringify(body)));
+    const data = Buffer.from(JSON.stringify(body));
+    const zipped = 'records' in body;
     const response = await s.bypass.run({ own: true }, () =>
       send(url, {
         method: 'POST',
-        body: data,
-        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' },
+        body: zipped ? gzipSync(data) : data,
+        headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', ...(zipped && { 'Content-Encoding': 'gzip' }) },
         signal: AbortSignal.timeout(Math.max(1, Math.round(timeoutS * 1000))),
       }),
     );
