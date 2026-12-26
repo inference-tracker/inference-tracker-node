@@ -49,6 +49,13 @@ function count(value: unknown): number {
   return 0;
 }
 
+/** What came back, without the input the answer repeats. */
+function result(content: unknown): unknown {
+  if (!isObject(content)) return content;
+  const { input: _input, status: _status, message: _message, logs: _logs, ...rest } = content;
+  return 'output' in rest ? rest.output : rest;
+}
+
 const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
 
 function watcher(spec: Spec): Watcher {
@@ -61,7 +68,7 @@ function watcher(spec: Spec): Watcher {
     return [null, null];
   }
 
-  function started(ex: Exchange): { model: string | null; settings: Record<string, unknown>; units: Record<string, number> } {
+  function started(ex: Exchange): { model: string | null; settings: Record<string, unknown>; units: Record<string, number>; input: unknown } {
     const body = ex.requestJson();
     const input = isObject(body) && isObject(body.input) ? body.input : {};
     const settings: Record<string, unknown> = {};
@@ -72,13 +79,13 @@ function watcher(spec: Spec): Watcher {
       const n = keys.reduce((sum, k) => sum + count(input[k]), 0);
       if (n) units[unit] = n;
     }
-    return { model: spec.model(ex, body), settings, units };
+    return { model: spec.model(ex, body), settings, units, input };
   }
 
   /** The whole call seen here: one "call" record. */
   function call(ex: Exchange, requestId: string | null, status: 'ok' | 'error' | 'cancelled', errorType: string | null, message: string | null): void {
     const s = started(ex);
-    emit(recordFor(ex, { provider: spec.name, model: s.model, requestId, status, errorType, errorMessage: status === 'error' && errorType !== 'cancelled' ? message : null, units: s.units, settings: s.settings }));
+    emit(recordFor(ex, { provider: spec.name, model: s.model, requestId, status, errorType, errorMessage: status === 'error' && errorType !== 'cancelled' ? message : null, units: s.units, settings: s.settings, input: s.input, output: status === 'ok' ? result(ex.content) : undefined }));
   }
 
   return {
@@ -107,7 +114,7 @@ function watcher(spec: Spec): Watcher {
           return;
         }
         const s = started(ex);
-        const start = recordFor(ex, { provider: spec.name, model: s.model, phase: 'start', requestId: a.id, settings: s.settings });
+        const start = recordFor(ex, { provider: spec.name, model: s.model, phase: 'start', requestId: a.id, settings: s.settings, input: s.input });
         emit(start);
         open.set(a.id, { start, units: s.units });
         while (open.size > MAX_OPEN) open.delete(open.keys().next().value as string);
@@ -125,6 +132,7 @@ function watcher(spec: Spec): Watcher {
             errorType,
             errorMessage: errorType && errorType !== 'cancelled' ? errorMessage(body) : null,
             units: { ...followed.units, ...(spec.finishUnits?.(body) ?? {}) },
+            output: errorType ? undefined : result(ex.content),
           }),
         );
       }

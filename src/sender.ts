@@ -20,12 +20,22 @@
 // - When the queue is full, the oldest record is logged and dropped.
 // Every batch tells the server how many records weren't delivered since the last one that got through (lost).
 // Each record has its own id, so a record sent twice is stored once.
+//
+// Where the host keeps a function going until it's told the work is done (Vercel, see waiter() in web.ts), each
+// record is sent that way, with either setting.
 
 import { gzipSync } from 'node:zlib';
+import { size } from './content.js';
 import * as log from './log.js';
 import { toWire, type Rec } from './record.js';
 import { state } from './state.js';
 import { SDK_NAME, VERSION } from './version.js';
+import { waiter } from './web.js';
+
+const MAX_BATCH_CONTENT = 4 * 1024 * 1024; // bytes of content in one batch: the server takes 5 MB
+const MAX_HELD_CONTENT = 32 * 1024 * 1024; // bytes of content waiting; past it, records wait without theirs
+const MAX_OUTPUTS = 1000;
+const SOON = 20; // ms: calls that end together go in one batch
 
 export interface SenderOptions {
   background?: boolean;
@@ -65,10 +75,15 @@ export class Client {
   readonly service: string | null;
   readonly project: string; // "" for the default project
   readonly flushTimeout: number;
+  readonly outputsUrl: string;
+  readonly background: boolean;
   private readonly o: Required<Omit<SenderOptions, 'post' | 'background'>>;
   private readonly post: Post;
   private queue: Wire[] = [];
+  private outputs: object[] = [];
+  private sizes = new Map<string, number>(); // bytes of content of each waiting record that has some
   private logged = new Set<string>();
+  private waiting = false; // the host was asked to wait for the next send
   private pausedUntil = 0;
   private timer: NodeJS.Timeout | null = null;
   private sending: Promise<boolean> | null = null; // the send in progress, background or flush
@@ -96,8 +111,10 @@ export class Client {
       flushPause: options.flushPause ?? 60,
     };
     this.flushTimeout = this.o.flushTimeout;
+    this.outputsUrl = new URL('outputs', init.url).href; // /api/ingest's neighbour
+    this.background = options.background !== false;
     this.post = options.post ?? post;
-    if (options.background !== false) {
+    if (this.background) {
       this.timer = setInterval(() => this.kick(), this.o.flushInterval * 1000);
       this.timer.unref?.();
     }
@@ -108,16 +125,54 @@ export class Client {
   record(r: Rec): void {
     try {
       const wire = toWire(r) as Wire;
+      this.hold(wire);
       this.queue.push(wire);
       if (this.queue.length > this.o.maxQueue) this.drop(this.queue.splice(0, this.queue.length - this.o.maxQueue));
       if (this.timer !== null && this.queue.length >= this.o.batchSize) setImmediate(() => this.kick());
+      this.askToWait();
     } catch (error) {
       log.warn('could not queue a record', error);
     }
   }
 
+  /** Queues something a run made (see output.ts). */
+  output(body: object): void {
+    this.outputs.push(body);
+    if (this.outputs.length > MAX_OUTPUTS) {
+      this.outputs.shift();
+      log.warnOnce('outputs-full', "too many outputs waiting; the oldest aren't sent");
+    }
+    this.askToWait();
+  }
+
   pending(): number {
-    return this.queue.length;
+    return this.queue.length + this.outputs.length;
+  }
+
+  /** Counts a record's content, and leaves it out when too much is waiting already. */
+  private hold(wire: Wire): void {
+    if (wire.input === undefined && wire.output === undefined) return;
+    const bytes = size([wire.input, wire.output]);
+    let held = bytes;
+    for (const n of this.sizes.values()) held += n;
+    if (held > MAX_HELD_CONTENT) {
+      delete wire.input;
+      delete wire.output;
+    } else this.sizes.set(wire.id, bytes);
+  }
+
+  /** On a host that freezes the process after the answer: asks it to wait until what's queued is sent. */
+  private askToWait(): void {
+    if (this.waiting) return;
+    const waitUntil = waiter();
+    if (!waitUntil) return;
+    this.waiting = true;
+    waitUntil(
+      new Promise((resolve) => setTimeout(resolve, SOON)).then(() => {
+        this.waiting = false;
+        return this.flush(5);
+      }),
+    );
   }
 
   paused(): boolean {
@@ -128,7 +183,7 @@ export class Client {
 
   /** A background send, unless one is already going. */
   private kick(): void {
-    if (this.sending || this.stopped || this.queue.length === 0) return;
+    if (this.sending || this.stopped || this.pending() === 0) return;
     const run = this.drain(Date.now() + this.o.retryFor * 1000, 'background')
       .catch((error) => {
         log.warn('background send failed', error);
@@ -146,7 +201,7 @@ export class Client {
    */
   async flush(timeoutS?: number): Promise<boolean> {
     try {
-      if (this.paused()) return this.queue.length === 0;
+      if (this.paused()) return this.pending() === 0;
       const deadline = Date.now() + (timeoutS ?? this.o.flushTimeout) * 1000;
       if (this.sending) await raceUntil(this.sending, deadline); // a batch on its way is part of this flush
       if (this.sending) return false;
@@ -174,7 +229,7 @@ export class Client {
     const deadline = Date.now() + timeoutS * 1000;
     try {
       if (this.sending) await raceUntil(this.sending, deadline);
-      if (this.sending || this.stopped) return this.queue.length === 0;
+      if (this.sending || this.stopped) return this.pending() === 0;
       const run = this.drain(deadline, 'shutdown');
       this.sending = run;
       try {
@@ -204,15 +259,56 @@ export class Client {
 
   private async drain(deadline: number, mode: Mode): Promise<boolean> {
     for (;;) {
-      if (Date.now() >= deadline) return this.queue.length === 0;
-      const batch = this.queue.splice(0, this.o.batchSize);
-      if (batch.length === 0) return true;
+      if (Date.now() >= deadline) return this.pending() === 0;
+      const batch = this.take();
+      if (batch.length === 0) return this.sendOutputs(deadline, mode);
       if (!(await this.send(batch, deadline, mode))) {
         this.logUnsent(batch); // once per record, and kept at the front for the next try
         this.putBack(batch);
         return false;
       }
     }
+  }
+
+  /** The next batch: fewer records when they carry a lot of content. */
+  private take(): Wire[] {
+    let n = 0;
+    let bytes = 0;
+    while (n < this.o.batchSize && n < this.queue.length) {
+      bytes += this.sizes.get(this.queue[n].id) ?? 0;
+      if (n > 0 && bytes > MAX_BATCH_CONTENT) break;
+      n += 1;
+    }
+    return this.queue.splice(0, n);
+  }
+
+  /** The outputs waiting, one request each. True when none is left. */
+  private async sendOutputs(deadline: number, mode: Mode): Promise<boolean> {
+    let delay = this.o.firstRetryDelay;
+    while (this.outputs.length) {
+      const left = (deadline - Date.now()) / 1000;
+      if (left <= 0) return false;
+      const body = this.outputs[0];
+      const result = await this.post(this.outputsUrl, this.key, body, Math.max(0.05, Math.min(this.o.requestTimeout, left))).catch((): PostResult => ({ outcome: 'retry' }));
+      if (result.outcome !== 'retry') {
+        if (this.outputs[0] === body) this.outputs.shift();
+        if (result.outcome === 'rejected') log.warn(`an output was refused (HTTP ${result.status})`);
+        continue;
+      }
+      if (!(await this.wait(result, delay, deadline, mode))) return false;
+      delay = Math.min(delay * 2, 30);
+    }
+    return true;
+  }
+
+  /** Waits before the next try. False when there isn't one: in a flush, out of time, or shutting down. */
+  private async wait(result: PostResult, delay: number, deadline: number, mode: Mode): Promise<boolean> {
+    if (mode === 'flush') return false; // in the app's time: never wait on a busy server
+    const wait = result.retryAfter ?? delay * (1 + Math.random() * 0.5);
+    if (wait * 1000 > deadline - Date.now()) return false;
+    if (mode === 'background' && this.stopped) return false;
+    await sleep(wait * 1000);
+    return !(mode === 'background' && this.stopped); // shutting down: shutdown() sends it
   }
 
   private async send(batch: Wire[], deadline: number, mode: Mode): Promise<boolean> {
@@ -237,7 +333,7 @@ export class Client {
       }
       if (result.outcome === 'sent') {
         this.lost -= lost;
-        for (const w of batch) this.logged.delete(w.id);
+        this.forget(batch);
         this.pausedUntil = 0; // the server is back: flushes try again
         return true;
       }
@@ -245,15 +341,10 @@ export class Client {
         log.warn(`ingest refused a batch of ${batch.length} records (HTTP ${result.status})`);
         this.logUnsent(batch);
         this.lost += batch.length;
-        for (const w of batch) this.logged.delete(w.id);
+        this.forget(batch);
         return true;
       }
-      if (mode === 'flush') return false; // in the app's time: never wait on a busy server
-      const wait = result.retryAfter ?? delay * (1 + Math.random() * 0.5);
-      if (wait * 1000 > deadline - Date.now()) return false;
-      if (mode === 'background' && this.stopped) return false;
-      await sleep(wait * 1000);
-      if (mode === 'background' && this.stopped) return false; // shutting down: shutdown() sends it
+      if (!(await this.wait(result, delay, deadline, mode))) return false;
       delay = Math.min(delay * 2, 30);
     }
   }
@@ -268,14 +359,22 @@ export class Client {
     if (!wires.length) return;
     this.logUnsent(wires);
     this.lost += wires.length;
-    for (const w of wires) this.logged.delete(w.id);
+    this.forget(wires);
+  }
+
+  private forget(wires: Wire[]): void {
+    for (const w of wires) {
+      this.logged.delete(w.id);
+      this.sizes.delete(w.id);
+    }
   }
 
   private logUnsent(wires: Wire[]): void {
     for (const w of wires) {
       if (this.logged.has(w.id)) continue;
       this.logged.add(w.id);
-      log.unsent(w);
+      const { input: _input, output: _output, ...rest } = w; // content never goes to the log
+      log.unsent(rest);
     }
   }
 }

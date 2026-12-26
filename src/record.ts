@@ -1,7 +1,8 @@
 // One record per inference call: who it was for, what was called, and what it used.
 //
-// Doesn't take the call's whole input or output (prompts, images, URLs), only what says who, what and how much; a
-// failed call's error message is kept as the provider wrote it, and may quote what was sent. Cost is not here
+// Doesn't take the call's whole input or output (prompts, images, URLs) unless the app asks for it with
+// init(dsn, { content: true }), only what says who, what and how much; a failed call's error message is kept as the
+// provider wrote it, and may quote what was sent. Cost is not here
 // either: it comes from the provider's bill, matched by request id or split by the usage in `units`.
 //
 // A failed call carries its error twice: errorType, a code ("ECONNRESET", "http_400"), and errorMessage, the
@@ -16,7 +17,8 @@
 
 import { randomUUID } from 'node:crypto';
 import * as code from './code.js';
-import { cleanProperties, current, type Context } from './context.js';
+import { keep, keepsContent } from './content.js';
+import { cleanProperties, current, REQUEST, withoutRequestsRun, type Context } from './context.js';
 
 export type Phase = 'call' | 'start' | 'finish';
 // "cancelled": the app stopped waiting (aborted, or timed out waiting) before the answer came, on a call recorded
@@ -48,6 +50,10 @@ export interface RecordInput {
   callId?: string | null;
   attempt?: number | null;
   userId?: string | null;
+  /** Who pays, when that isn't the user: a company with many users. */
+  customerId?: string | null;
+  /** The longer job or conversation the run is part of. */
+  groupId?: string | null;
   /** One use of a feature. */
   runId?: string | null;
   /** @deprecated Use runId. Read only when there's no runId. */
@@ -61,6 +67,9 @@ export interface RecordInput {
   callName?: string | null;
   /** The app's functions that made the call, nearest first. Filled in from the stack when left out. */
   code?: string[] | null;
+  /** What was sent and what came back. Kept only when the app asks for content (see content.ts). */
+  input?: unknown;
+  output?: unknown;
 }
 
 export interface Rec extends RecordInput {
@@ -71,6 +80,7 @@ export interface Rec extends RecordInput {
   id: string;
   recordedAt: number;
   project?: string; // which project's key sends it; never on the wire
+  request?: Context[typeof REQUEST]; // the request it was made in: its user may be known only later; never on the wire
 }
 
 /**
@@ -79,6 +89,7 @@ export interface Rec extends RecordInput {
  */
 export function newRecord(input: RecordInput, ctx: Context = current(), functions?: string[] | null): Rec {
   const phase = input.phase ?? 'call';
+  if (phase === 'finish') ctx = withoutRequestsRun(ctx);
   const run = input.runId !== undefined ? input.runId : input.taskId !== undefined ? input.taskId : ctx.runId;
   const rec: Rec = {
     ...input,
@@ -87,6 +98,8 @@ export function newRecord(input: RecordInput, ctx: Context = current(), function
     units: input.units ?? {},
     settings: input.settings ?? {},
     userId: input.userId !== undefined ? input.userId : ctx.userId,
+    customerId: input.customerId !== undefined ? input.customerId : ctx.customerId,
+    groupId: input.groupId !== undefined ? input.groupId : ctx.groupId,
     runId: run,
     taskId: run,
     feature: input.feature !== undefined ? input.feature : ctx.feature,
@@ -97,6 +110,9 @@ export function newRecord(input: RecordInput, ctx: Context = current(), function
     id: randomUUID().replace(/-/g, ''),
     recordedAt: Date.now() / 1000,
     project: ctx.project,
+    request: ctx[REQUEST],
+    input: keepsContent() ? keep(input.input) : undefined,
+    output: keepsContent() ? keep(input.output) : undefined,
   };
   if (input.code === undefined && phase !== 'finish') {
     const found = functions !== undefined ? functions : code.functions();
@@ -106,6 +122,8 @@ export function newRecord(input: RecordInput, ctx: Context = current(), function
 }
 
 export function toWire(r: Rec): Record<string, unknown> {
+  const userId = r.userId === undefined ? r.request?.user() : r.userId;
+  const customerId = r.customerId === undefined ? r.request?.customer(userId ?? undefined) : r.customerId;
   const wire: Record<string, unknown> = {
     id: r.id,
     phase: r.phase,
@@ -122,7 +140,9 @@ export function toWire(r: Rec): Record<string, unknown> {
     settings: jsonable(r.settings),
     call_id: r.callId,
     attempt: r.attempt,
-    user_id: r.userId,
+    user_id: userId,
+    customer_id: customerId,
+    group_id: r.groupId,
     task_id: r.runId, // the name every server reads, older ones included
     feature: r.feature,
     properties: cleanProperties(r.properties),
@@ -130,6 +150,8 @@ export function toWire(r: Rec): Record<string, unknown> {
     parent_request_id: r.parentRequestId,
     call_name: r.callName,
     'code.functions': r.code?.length ? r.code.slice(0, code.DEPTH).map((f) => String(f).slice(0, 300)) : null,
+    input: r.input,
+    output: r.output,
   };
   for (const key of Object.keys(wire)) {
     const v = wire[key];

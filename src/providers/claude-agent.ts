@@ -18,6 +18,7 @@
 
 import { activeHere } from '../client.js';
 import * as code from '../code.js';
+import { Gatherer, keepsContent } from '../content.js';
 import { current, type Context } from '../context.js';
 import { get, isObject, num } from '../http/exchange.js';
 import * as log from '../log.js';
@@ -73,7 +74,7 @@ function safeHost(url: string): string | undefined {
 }
 
 class Turn {
-  private readonly open = new Map<string, { id?: string; model?: string; usage: Record<string, unknown>; started: number }>();
+  private readonly open = new Map<string, { id?: string; model?: string; usage: Record<string, unknown>; started: number; content: Gatherer | null }>();
   private readonly covered = new Map<string, Usage>(); // per model, what the round trips recorded
   private streamed = false;
 
@@ -83,6 +84,7 @@ class Turn {
     private readonly functions: string[] | null,
     private readonly fresh: boolean, // a new session: its totals start at zero
     private readonly requestedModel: string | undefined,
+    private prompt?: unknown, // what was asked, for the first call's content
   ) {}
 
   see(message: any): void {
@@ -99,13 +101,14 @@ class Turn {
       this.streamed = true;
       this.close(key);
       const m = get(event, 'message');
-      this.open.set(key, { id: get(m, 'id'), model: get(m, 'model'), usage: { ...(get(m, 'usage') ?? {}) }, started: Date.now() / 1000 });
+      this.open.set(key, { id: get(m, 'id'), model: get(m, 'model'), usage: { ...(get(m, 'usage') ?? {}) }, started: Date.now() / 1000, content: keepsContent() ? new Gatherer() : null });
     } else if (type === 'message_delta') {
       const turn = this.open.get(key);
       if (turn && isObject(event.usage)) Object.assign(turn.usage, event.usage);
+      turn?.content?.see(event);
     } else if (type === 'message_stop') {
       this.close(key);
-    }
+    } else this.open.get(key)?.content?.see(event);
   }
 
   private close(key: string): void {
@@ -114,6 +117,8 @@ class Turn {
     this.open.delete(key);
     const units = anthropicUnits({ usage: turn.usage });
     const model = turn.model ?? this.requestedModel ?? null;
+    const input = key === '' ? this.prompt : undefined;
+    if (key === '') this.prompt = undefined;
     if (model) {
       const c = this.covered.get(plain(model)) ?? { ...ZERO };
       c.inputTokens += num(turn.usage.input_tokens) ?? 0;
@@ -134,6 +139,8 @@ class Turn {
           durationS: Math.round((Date.now() / 1000 - turn.started) * 1000) / 1000,
           units,
           settings: { ...this.where.place },
+          input,
+          output: turn.content?.answer(),
         },
         this.ctx,
         this.functions,
@@ -221,7 +228,7 @@ export function track<F extends (...args: any[]) => any>(queryFn: F): F {
       const options = get(args[0], 'options') ?? {};
       const env = isObject(options.env) ? options.env : process.env;
       const fresh = !options.resume && !options.continue;
-      return wrapQuery(q, new Turn(whereFrom(env), current(), code.functions(), fresh, typeof options.model === 'string' ? options.model : undefined));
+      return wrapQuery(q, new Turn(whereFrom(env), current(), code.functions(), fresh, typeof options.model === 'string' ? options.model : undefined, typeof args[0]?.prompt === 'string' ? args[0].prompt : undefined));
     } catch (error) {
       log.warn('could not track a Claude Agent SDK query', error);
       return q;

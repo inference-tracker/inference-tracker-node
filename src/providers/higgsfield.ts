@@ -10,6 +10,7 @@
 // Higgsfield reports no usage, so the record keeps what the price depends on: the settings sent (resolution,
 // duration...), never the input itself.
 
+import { answered } from '../content.js';
 import { get, type Exchange, type Watcher } from '../http/exchange.js';
 import { asCode, errorMessage, type Rec } from '../record.js';
 import { emit, failure, finishOf, firstCode, httpMessage, pick, recordFor } from './common.js';
@@ -37,7 +38,7 @@ function end(start: Rec, status: string, answer?: unknown): void {
   open.delete(start.requestId!);
   const ok = status === 'completed';
   const message = ok || status.startsWith('cancel') ? null : errorMessage(answer);
-  emit(finishOf(start, { requestId: start.requestId, status: ok ? 'ok' : 'error', errorType: ok ? null : asCode(status) ?? 'error', errorMessage: message }));
+  emit(finishOf(start, { requestId: start.requestId, status: ok ? 'ok' : 'error', errorType: ok ? null : asCode(status) ?? 'error', errorMessage: message, output: ok ? answered(answer) : undefined }));
 }
 
 export const higgsfieldWatcher: Watcher = {

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import Anthropic from '@anthropic-ai/sdk';
-import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
+import { AnthropicBedrock, AnthropicBedrockMantle } from '@anthropic-ai/bedrock-sdk';
 import { AnthropicFoundry } from '@anthropic-ai/foundry-sdk';
 import * as tracker from '../src/index.js';
 import { Catcher, FakeNetwork, settle } from './harness.js';
@@ -160,5 +160,70 @@ describe('Azure AI Foundry', () => {
     await client.messages.create({ model: 'claude-opus-5-5', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] });
     const [rec] = await records();
     expect(rec).toMatchObject({ 'gen_ai.provider.name': 'azure.ai.openai', 'gen_ai.response.id': 'msg_f', settings: { azure_resource: 'acme-foundry' }, units: { output_tokens: 50 } });
+  });
+});
+
+describe("Anthropic's API through a cloud", () => {
+  it('Bedrock has its own Anthropic route, AWS and Google Cloud pass on to Anthropic', async () => {
+    net.route((r) => (/\/v1\/messages$/.test(r.path) && /api\.aws$|^claude\.googleapis\.com$/.test(r.host) ? { json: message(r.json().model, 'msg_c'), headers: { 'x-amzn-requestid': 'aws-req-m' } } : undefined));
+    await new AnthropicBedrockMantle({ awsRegion: 'us-east-1', apiKey: 'bedrock-key' }).messages.create({ model: 'anthropic.claude-opus-5-6', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] });
+    const body = JSON.stringify({ model: 'claude-opus-5-6' });
+    await fetch('https://aws-external-anthropic.eu-west-1.api.aws/v1/messages', { method: 'POST', body });
+    await fetch('https://claude.googleapis.com/v1/projects/acme-prod/locations/global/v1/messages', { method: 'POST', body });
+    expect((await records()).map((r) => [r['gen_ai.provider.name'], r['gen_ai.response.id'], r.settings.aws_region ?? r.settings.gcp_project])).toEqual([
+      ['aws.bedrock', 'aws-req-m', 'us-east-1'],
+      ['anthropic', 'msg_c', 'eu-west-1'],
+      ['anthropic', 'msg_c', 'acme-prod'],
+    ]);
+  });
+});
+
+describe('what the answer bills apart', () => {
+  it("adds a compaction's tokens, and records an advisor's model as a call of its own", async () => {
+    const step = { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const iterations = [{ type: 'compaction', ...step }, { type: 'message', ...step }, { type: 'advisor_message', model: 'claude-fable-5-1', ...step }];
+    net.route((r) => (r.host === 'api.anthropic.com' && r.body.includes('iterate') ? { json: { ...message('claude-opus-5-6'), usage: { input_tokens: 100, output_tokens: 20, iterations } } } : undefined));
+    await tracker.context({ runId: 'r1' }, () => new Anthropic({ apiKey: KEY }).messages.create({ model: 'claude-opus-5-6', max_tokens: 10, messages: [{ role: 'user', content: 'iterate' }] }));
+    const [call, advisor] = await records();
+    expect(call.units).toEqual({ input_tokens: 110, output_tokens: 24 });
+    expect(advisor).toMatchObject({ 'gen_ai.request.model': 'claude-fable-5-1', units: { input_tokens: 10, output_tokens: 4 }, parent_provider: 'anthropic', parent_request_id: 'msg_01', task_id: 'r1' });
+    expect(advisor['gen_ai.response.id']).toBeUndefined();
+  });
+});
+
+describe('batches', () => {
+  it('are recorded when their results are read, for who made them, once', async () => {
+    const batch = (ended: boolean) => ({
+      id: 'msgbatch_1', type: 'message_batch', processing_status: ended ? 'ended' : 'in_progress', created_at: '2026-12-01T10:00:00Z', ended_at: ended ? '2026-12-01T10:30:00Z' : null,
+      results_url: ended ? 'https://api.anthropic.com/v1/messages/batches/msgbatch_1/results' : null, request_counts: {},
+    });
+    const lines = [
+      { custom_id: 'a', result: { type: 'succeeded', message: message('claude-opus-5-6', 'msg_a') } },
+      { custom_id: 'b', result: { type: 'errored', error: { type: 'error', error: { type: 'invalid_request_error', message: 'Too long' } } } },
+      { custom_id: 'c', result: { type: 'expired' } },
+      { custom_id: 'd', result: { type: 'canceled' } },
+    ];
+    net.route((r) => {
+      if (r.path === '/v1/messages/batches') return { json: batch(false) };
+      if (r.path === '/v1/messages/batches/msgbatch_1') return { json: batch(true) };
+      if (r.path === '/v1/messages/batches/msgbatch_1/results') return { raw: Buffer.from(lines.map((l) => JSON.stringify(l) + '\n').join('')), headers: { 'content-type': 'application/x-jsonl' } };
+      return undefined;
+    });
+    const client = new Anthropic({ apiKey: KEY });
+    await tracker.context({ userId: 'u1', feature: 'tag-photos' }, () => client.messages.batches.create({ requests: [{ custom_id: 'a', params: { model: 'claude-opus-5-6', max_tokens: 10, messages: [{ role: 'user', content: 'x' }] } }] }));
+    const read = async () => {
+      const seen: string[] = [];
+      for await (const line of await client.messages.batches.results('msgbatch_1')) seen.push(line.custom_id);
+      return seen;
+    };
+    expect(await read()).toEqual(['a', 'b', 'c', 'd']);
+    const first = await records();
+    expect(first.map((r) => [r['gen_ai.response.id'], r.status, r['error.type']])).toEqual([['msg_a', 'ok', undefined], [undefined, 'error', 'invalid_request_error'], [undefined, 'error', 'expired'], [undefined, 'cancelled', 'canceled']]);
+    expect(first[0]).toMatchObject({ user_id: 'u1', feature: 'tag-photos', started_at: 1796119200, duration_s: 1800, settings: { service_tier: 'batch', key_hint: 'sk-ant-a…XYZW' }, units: { input_tokens: 1210, output_tokens: 50 } });
+    // The Python library gives the same id: sha256("anthropic-batch|msgbatch_1|a").
+    expect(first[0].id).toBe('6397dce8c89a31d5f431256059541e13');
+    catcher.clear();
+    await read();
+    expect((await records()).map((r) => r.id)).toEqual(first.map((r) => r.id));
   });
 });

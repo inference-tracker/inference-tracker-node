@@ -5,8 +5,9 @@
 // Answers are read as they arrive and boiled down to what a record needs: a JSON answer is parsed whole (long
 // strings, such as base64 images, are cut out first); a stream (server-sent events, AWS event streams) is read
 // event by event, and only ids, model names, usage and error codes are kept from it. The rest is dropped as it
-// goes: no text of an answer is kept.
+// goes: no text of an answer is kept, unless the app asked for content (content.ts).
 
+import { Gatherer, keepsContent, note } from '../content.js';
 import type { Context } from '../context.js';
 import { asCode, errorMessage } from '../record.js';
 
@@ -31,6 +32,8 @@ export interface Exchange {
   text?: string;
   ctx: Context; // who the call was for, read when it was sent
   code: string[] | null; // the app's functions that sent it
+  /** What came back, when the app keeps content: the answer's body, or a stream's answer put back together. */
+  content?: unknown;
   readonly ok: boolean;
 }
 
@@ -43,22 +46,32 @@ export interface Watcher {
   seen(ex: Exchange, body: any): void;
   /** The request got no answer at all: ex.error. */
   failed(ex: Exchange): void;
+  /** An answer that is a file of JSON lines: each is given to line() as it comes, then seen(ex, undefined). */
+  readsLines?(ex: Exchange): boolean;
+  line?(ex: Exchange, value: any): void;
 }
 
 // --- request bodies ---------------------------------------------------------------------------------
 
 const BIG = 256 * 1024;
 const LONG_STRING = /"(?:[^"\\]){2048,}"/g; // a long string without escapes: base64 media, mostly
+const LONG_WORD = /"([^"\\\s]{2048,})"/g; // one without a space either: media, never a text
 const MAX_JSON = 32 * 1024 * 1024;
 
 /** JSON text parsed, with long strings cut out first when it's big, so a request with media costs little. */
 export function parseJson(text: string): any {
   if (!text || text.length > MAX_JSON) return undefined;
   try {
-    return JSON.parse(text.length > BIG ? text.replace(LONG_STRING, '""') : text);
+    if (text.length <= BIG) return JSON.parse(text);
+    return JSON.parse(keepsContent() ? text.replace(LONG_WORD, (_all, word) => `"${media(word)}"`) : text.replace(LONG_STRING, '""'));
   } catch {
     return undefined;
   }
+}
+
+function media(word: string): string {
+  const url = /^data:([\w.+-]+\/[\w.+-]+)?[^,]{0,100},/.exec(word.slice(0, 200));
+  return note(url?.[1], ((word.length - (url?.[0].length ?? 0)) * 3) / 4);
 }
 
 /** A fetch body or node:http chunks, as JSON or a form's text fields. Never reads a stream. */
@@ -68,8 +81,12 @@ export function bodyJson(body: unknown): any {
     if (typeof body === 'string') return parseJson(body);
     if (body instanceof URLSearchParams) return Object.fromEntries(body);
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
-      const out: Record<string, string> = {};
-      for (const [k, v] of body.entries()) if (typeof v === 'string' && v.length < 1000) out[k] = v;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of body.entries()) {
+        if (typeof v === 'string') {
+          if (v.length < 1000 || keepsContent()) out[k] = v;
+        } else if (keepsContent()) out[k] = note(v.type, v.size);
+      }
       return out;
     }
     if (body instanceof ArrayBuffer) return parseJson(Buffer.from(body).toString('utf8'));
@@ -83,7 +100,7 @@ export function bodyJson(body: unknown): any {
 
 // --- answers ------------------------------------------------------------------------------------------
 
-export type BodyKind = 'json' | 'sse' | 'eventstream';
+export type BodyKind = 'json' | 'sse' | 'eventstream' | 'lines';
 
 export function bodyKind(contentType: string | undefined): BodyKind {
   const type = (contentType ?? '').toLowerCase();
@@ -104,7 +121,26 @@ export class BodyReader {
   /** A JSON answer that didn't parse: its first characters (an error page's text says why the call failed). */
   unparsed?: string;
 
-  constructor(private readonly kind: BodyKind, private readonly limit = MAX_JSON) {}
+  private readonly gathered = keepsContent() ? new Gatherer() : undefined;
+
+  /** onLine: for kind 'lines', what each line said. */
+  constructor(private readonly kind: BodyKind, private readonly onLine?: (value: any) => void, private readonly limit = MAX_JSON) {}
+
+  /** A stream's answer put back together, when the app keeps content. */
+  content(): unknown {
+    return this.gathered?.answer();
+  }
+
+  private event(value: any): void {
+    absorb(this.summary, value);
+    this.gathered?.see(value);
+  }
+
+  private lines(final: boolean): void {
+    const lines = this.text.split('\n');
+    this.text = final ? '' : lines.pop() ?? '';
+    for (const line of lines) if (line.trim()) this.onLine?.(parseJson(line));
+  }
 
   push(chunk: Uint8Array): void {
     try {
@@ -117,9 +153,10 @@ export class BodyReader {
           return;
         }
         this.parts.push(Buffer.from(chunk));
-      } else if (this.kind === 'sse') {
+      } else if (this.kind === 'sse' || this.kind === 'lines') {
         this.text += this.decoder.decode(chunk, { stream: true });
-        this.sseEvents(false);
+        if (this.kind === 'sse') this.sseEvents(false);
+        else this.lines(false);
       } else {
         this.binary = this.binary.length ? Buffer.concat([this.binary, Buffer.from(chunk)]) : Buffer.from(chunk);
         this.frames();
@@ -142,6 +179,10 @@ export class BodyReader {
       if (this.kind === 'sse') {
         this.text += this.decoder.decode();
         this.sseEvents(true);
+      } else if (this.kind === 'lines') {
+        this.text += this.decoder.decode();
+        this.lines(true);
+        return undefined;
       }
     } catch {
       // keep what was read
@@ -160,7 +201,7 @@ export class BodyReader {
         .map((line) => line.slice(5).replace(/^ /, ''))
         .join('\n');
       if (!data || data === '[DONE]') continue;
-      absorb(this.summary, parseJson(data));
+      this.event(parseJson(data));
     }
   }
 
@@ -183,8 +224,8 @@ export class BodyReader {
         continue;
       }
       const event = parseJson(payload);
-      if (event && typeof event.bytes === 'string') absorb(this.summary, parseJson(Buffer.from(event.bytes, 'base64').toString('utf8')));
-      else absorb(this.summary, event);
+      if (event && typeof event.bytes === 'string') this.event(parseJson(Buffer.from(event.bytes, 'base64').toString('utf8')));
+      else this.event(event);
     }
   }
 }

@@ -21,7 +21,8 @@
 // - Jobs answered to a webhook aren't seen ending: runpod.webhook(body) records that finish.
 //
 // Units on the finish: delay_seconds and execution_seconds. The model is the endpoint id. Nothing of the input or
-// output is recorded, only the job's policy settings (executionTimeout, lowPriority, ttl). Health, purge-queue,
+// output is recorded (unless the app asks for content), only the job's policy settings (executionTimeout, lowPriority,
+// ttl). Health, purge-queue,
 // retry and other paths pass through unseen. The OpenAI-compatible route (/v2/<endpoint>/openai/v1) is the openai
 // watcher's, recorded as provider "runpod" with the endpoint id in the settings.
 
@@ -103,8 +104,14 @@ function completed(ex: Exchange, endpoint: string, jobId: string | null, errorTy
       errorMessage: errorType && !stop ? why : null,
       units: u,
       settings: settings(ex),
+      input: ex.requestJson()?.input,
+      output: errorType ? undefined : output(ex.content),
     }),
   );
+}
+
+function output(content: unknown): unknown {
+  return isObject(content) ? content.output : undefined;
 }
 
 /** A job seen ended: the finish of the one this process follows, or, for a job sent elsewhere, a finish of its own. Once. */
@@ -114,7 +121,7 @@ function endedSeen(ex: Exchange, endpoint: string, jobId: string | null, errorTy
   const msg = errorType && errorType !== 'cancelled' ? why : null;
   endedNow(jobId);
   if (start) {
-    emit(finishOf(start, { requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: msg, units: u }));
+    emit(finishOf(start, { requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: msg, units: u, output: errorType ? undefined : output(ex.content) }));
     return;
   }
   const ran = (u.delay_seconds ?? 0) + (u.execution_seconds ?? 0);
@@ -132,6 +139,7 @@ function endedSeen(ex: Exchange, endpoint: string, jobId: string | null, errorTy
         // recorded, is earlier and wins.
         startedAt: ran ? Math.round((Date.now() / 1000 - ran) * 1000) / 1000 : null,
         units: u,
+        output: errorType ? undefined : output(ex.content),
       },
       ex.ctx,
     ),
@@ -158,7 +166,7 @@ export const runpodWatcher: Watcher = {
       const status = answer.status;
       if (typeof status === 'string' && status in ENDED) return completed(ex, endpoint, id, ENDED[status], units(answer), message(answer, status));
       if (!id) return completed(ex, endpoint, null, 'no_job_id');
-      const start = recordFor(ex, { provider: PROVIDER, model: endpoint, phase: 'start', requestId: id, settings: settings(ex) });
+      const start = recordFor(ex, { provider: PROVIDER, model: endpoint, phase: 'start', requestId: id, settings: settings(ex), input: ex.requestJson()?.input });
       emit(start);
       open.set(id, start);
       while (open.size > MAX_OPEN) open.delete(open.keys().next().value as string);
@@ -195,8 +203,8 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
     const why = message(body, status);
     emit(
       start
-        ? finishOf(start, { requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: units(body) })
-        : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: units(body) }),
+        ? finishOf(start, { requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: units(body), output: errorType ? undefined : body.output })
+        : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId: jobId, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: units(body), output: errorType ? undefined : body.output }),
     );
     return true;
   } catch (error) {

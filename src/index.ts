@@ -6,7 +6,8 @@
 //
 //     await inferenceTracker.context({ userId: req.user.id, feature: 'review-contract', runId: job.id }, () => handle(req));
 //
-// What a call was for and what it used, not its input or output; a failed call keeps its error message. Without a
+// What a call was for and what it used, not its input or output (unless init() is given content: true); a failed call
+// keeps its error message. Without a
 // key nothing is sent and nothing is read.
 
 import { webhook, WORKFLOW_ENVELOPE_HEADER } from './providers/fal.js';
@@ -15,7 +16,9 @@ import { apps as modalApps, fromName as modalFromName, track as modalTrack } fro
 import { inside as runpodInside, webhook as runpodWebhook } from './providers/runpod.js';
 
 export { init, record, flush, shutdown, active, parseDsn, type InitOptions } from './client.js';
-export { context, current, type Context, type ContextOptions, type Properties } from './context.js';
+export { context, current, setUser, type Context, type ContextOptions, type Properties } from './context.js';
+export { express, hono, route, type RequestOptions } from './web.js';
+export { output, type OutputOptions, type OutputType } from './output.js';
 export { wrapFetch } from './http/fetch.js';
 export { errorMessage, type RecordInput, type Phase, type Status } from './record.js';
 export { VERSION } from './version.js';

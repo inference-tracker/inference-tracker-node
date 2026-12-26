@@ -183,7 +183,7 @@ function finishOperation(name: string, operation: any, ex: Exchange): void {
     const reasons = get(response, 'raiMediaFilteredReasons') ?? get(response, 'generateVideoResponse', 'raiMediaFilteredReasons');
     if (Array.isArray(reasons)) message = errorMessage(reasons.filter((r) => typeof r === 'string').join('; '));
   }
-  emit(finishOf(start, { requestId: name, status: errorType ? 'error' : 'ok', errorType, errorMessage: message, units }));
+  emit(finishOf(start, { requestId: name, status: errorType ? 'error' : 'ok', errorType, errorMessage: message, units, output: errorType ? undefined : response }));
 }
 
 // --- the watcher ----------------------------------------------------------------------------------------

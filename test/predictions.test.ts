@@ -131,6 +131,7 @@ describe('Pruna', () => {
     await fetch('https://api.pruna.ai/v1/predictions', { method: 'POST', headers, body: JSON.stringify({ input: INPUT }) });
     submit = { status: 422, json: { detail: '- input.prompt: Field required\n', status: 422, title: 'Input validation failed' } };
     await fetch('https://api.pruna.ai/v1/predictions', { method: 'POST', headers, body: JSON.stringify({ input: {} }) });
+    await settle(); // the refusals' bodies are read beside the app: the next one fails at once
     net.route((r) => (r.host === 'api.pruna.ai' && r.headers.model === 'hangs' ? { hangUp: true } : undefined));
     await expect(fetch('https://api.pruna.ai/v1/predictions', { method: 'POST', headers: { ...headers, Model: 'hangs' }, body: '{}' })).rejects.toThrow();
     const recs = await records();

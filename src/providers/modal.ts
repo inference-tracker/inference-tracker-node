@@ -4,7 +4,7 @@
 // Modal bills machine time (GPU, CPU, memory) by app, not by call. Each record says which app and function ran,
 // when and for how long, so the server can split an app's bill over the calls that ran on it. The model is
 // "<app>/<function>" (a class method: "<app>/<Class>.<method>"), the Modal function call id ("fc-...") is the
-// request id. Nothing of the arguments or the result is recorded.
+// request id. Nothing of the arguments or the result is recorded, unless the app asks for content (content.ts).
 //
 // Web endpoints (https://<workspace>--<label>.modal.run/...): one "call" record per answer, with the id from Modal's
 // modal-function-call-id header. A long request Modal redirects (303) until the result is ready is one record, from
@@ -27,6 +27,7 @@
 import { performance } from 'node:perf_hooks';
 import { activeHere } from '../client.js';
 import * as code from '../code.js';
+import { keep, keepsContent } from '../content.js';
 import { current } from '../context.js';
 import type { Exchange, Watcher } from '../http/exchange.js';
 import { seconds } from '../http/exchange.js';
@@ -92,7 +93,8 @@ export const modalWatcher: Watcher = {
     return host.endsWith(HOST_SUFFIX);
   },
   wantsBody(ex) {
-    return ex.status >= 400; // a failed answer's body says why
+    // A failed answer's body says why. One that worked is read only for its content, when that's text.
+    return ex.status >= 400 || (keepsContent() && ex.ok && /json|^text\//.test(ex.header('content-type') ?? ''));
   },
   seen(ex, body) {
     let callId = ex.header(CALL_ID_HEADER) || param(ex.query) || (ex.responseUrl ? param(ex.responseUrl.searchParams) : null);
@@ -124,10 +126,10 @@ interface Call {
   done: boolean;
 }
 
-function startRecord(model: string, settings: Record<string, unknown>): { rec: Rec; clock: number } | null {
+function startRecord(model: string, settings: Record<string, unknown>, args: unknown[]): { rec: Rec; clock: number } | null {
   try {
     if (!activeHere()) return null;
-    return { rec: newRecord({ provider: PROVIDER, model, phase: 'start', startedAt: Date.now() / 1000, settings: { ...settings } }, current(), code.functions()), clock: performance.now() };
+    return { rec: newRecord({ provider: PROVIDER, model, phase: 'start', startedAt: Date.now() / 1000, settings: { ...settings }, input: args }, current(), code.functions()), clock: performance.now() };
   } catch (error) {
     log.warn('could not start tracking a Modal call', error);
     return null;
@@ -135,7 +137,7 @@ function startRecord(model: string, settings: Record<string, unknown>): { rec: R
 }
 
 /** The whole call seen here: one "call" record. */
-function completed(s: { rec: Rec; clock: number }, error: unknown, failed: boolean): void {
+function completed(s: { rec: Rec; clock: number }, error: unknown, failed: boolean, result?: unknown): void {
   try {
     const r = s.rec;
     r.phase = 'call';
@@ -145,18 +147,21 @@ function completed(s: { rec: Rec; clock: number }, error: unknown, failed: boole
       r.status = stopped ? 'cancelled' : 'error';
       r.errorType = errorName(error);
       r.errorMessage = stopped ? null : errorMessage(error);
-    } else r.status = 'ok';
+    } else {
+      r.status = 'ok';
+      if (keepsContent()) r.output = keep(result);
+    }
     emit(r);
   } catch (e) {
     log.warn('tracking a Modal call failed', e);
   }
 }
 
-function finish(call: Call, errorType: string | null, message: string | null = null): void {
+function finish(call: Call, errorType: string | null, message: string | null = null, output?: unknown): void {
   if (call.done) return;
   call.done = true;
   try {
-    emit(finishOf(call.start, { requestId: call.start.requestId, status: errorType ? 'error' : 'ok', errorType, errorMessage: errorType && errorType !== 'cancelled' ? message : null }));
+    emit(finishOf(call.start, { requestId: call.start.requestId, status: errorType ? 'error' : 'ok', errorType, errorMessage: errorType && errorType !== 'cancelled' ? message : null, output }));
   } catch (e) {
     log.warn('tracking a Modal call failed', e);
   }
@@ -192,11 +197,11 @@ function trackCall<C extends object>(functionCall: C, call: Call): C {
         return (...args: unknown[]) =>
           around(
             () => value.apply(target, args),
-            (_r, error, failed) => {
+            (result, error, failed) => {
               // Modal's "no result yet" for get({ timeoutMs }) (a TimeoutError), or the app aborting the wait: the
               // call is still running on Modal, so it isn't finished.
               if (failed && cancelled(error)) return undefined;
-              finish(call, failed ? errorName(error) : null, failed ? errorMessage(error) : null);
+              finish(call, failed ? errorName(error) : null, failed ? errorMessage(error) : null, failed ? undefined : result);
               return undefined;
             },
           );
@@ -237,11 +242,11 @@ export function track<F extends object>(fn: F, model: string, settings: Record<s
       if (typeof value !== 'function') return value;
       if (key === 'remote') {
         return (...args: unknown[]) => {
-          const s = startRecord(model, settings);
+          const s = startRecord(model, settings, args);
           return around(
             () => value.apply(target, args),
-            (_r, error, failed) => {
-              if (s) completed(s, error, failed);
+            (result, error, failed) => {
+              if (s) completed(s, error, failed, result);
               return undefined;
             },
           );
@@ -249,7 +254,7 @@ export function track<F extends object>(fn: F, model: string, settings: Record<s
       }
       if (key === 'spawn') {
         return (...args: unknown[]) => {
-          const s = startRecord(model, settings);
+          const s = startRecord(model, settings, args);
           return around(
             () => value.apply(target, args),
             (functionCall: any, error, failed) => {

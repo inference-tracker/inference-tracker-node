@@ -13,11 +13,13 @@
 // A failed call, webhook or workflow step carries the error's message as fal wrote it.
 //
 // Uploads, status streams and other hosts pass through unseen. Settings: of the input, only the names in SETTINGS
-// (the ones that change the price) are copied; never the whole input, so prompts and media URLs stay out.
+// (the ones that change the price) are copied; never the whole input, so prompts and media URLs stay out (unless the
+// app asks for content, see content.ts).
 
 import { get, headerNumber, isObject, type Exchange, type Watcher } from '../http/exchange.js';
 import { activeHere } from '../client.js';
-import { current } from '../context.js';
+import { keepsContent } from '../content.js';
+import { current, withoutRequestsRun } from '../context.js';
 import * as log from '../log.js';
 import { asCode, errorMessage, newRecord, type Rec, type RecordInput } from '../record.js';
 import { emit, failure, finishOf, httpMessage, pick, recordFor } from './common.js';
@@ -105,11 +107,11 @@ function billable(ex: Exchange, units: Record<string, number>): void {
   if (n !== undefined) units.billable_units = n;
 }
 
-function finish(call: Call, errorType: string | null, result?: unknown, message: string | null = null): void {
+function finish(call: Call, errorType: string | null, result?: unknown, message: string | null = null, output?: unknown): void {
   const id = call.start.requestId;
   if (id) open.delete(id);
   const why = errorType && errorType !== 'cancelled' ? message : null;
-  emit(finishOf(call.start, { requestId: id, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: { ...call.units } }));
+  emit(finishOf(call.start, { requestId: id, status: errorType ? 'error' : 'ok', errorType, errorMessage: why, units: { ...call.units }, output }));
   if (result !== undefined) safeSteps(result, id, call.start, call.start.project);
 }
 
@@ -121,10 +123,10 @@ export const falWatcher: Watcher = {
   wantsBody(ex) {
     const [kind, id] = route(ex);
     if (kind === 'submit') return true;
-    if (kind === 'run') return !ex.ok || asksEnvelope(ex);
+    if (kind === 'run') return !ex.ok || asksEnvelope(ex) || keepsContent();
     const call = id ? open.get(id) : undefined;
     if (kind === 'status') return !!call && ex.ok;
-    if (kind === 'result') return !!call && (!ex.ok || call.envelope);
+    if (kind === 'result') return !!call && (!ex.ok || call.envelope || keepsContent());
     return false;
   },
   seen(ex, body) {
@@ -172,7 +174,7 @@ export const falWatcher: Watcher = {
         errorType = `http_${ex.status}`;
       }
       billable(ex, call.units);
-      finish(call, errorType, ex.ok && call.envelope ? body : undefined, httpMessage(ex, body));
+      finish(call, errorType, ex.ok && call.envelope ? body : undefined, httpMessage(ex, body), ex.content);
     } else if (kind === 'cancel' && ex.ok) {
       const call = id ? open.get(id) : undefined;
       if (call) finish(call, 'cancelled');
@@ -206,14 +208,15 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
     const ok = (body as any).status === 'OK';
     const errorType = ok ? null : detailCode((body as any).payload) ?? 'error';
     const message = ok ? null : webhookMessage(body as Record<string, any>);
+    const output = ok ? (body as any).payload : undefined;
     const call = open.get(requestId);
     if (call) open.delete(requestId);
     const r = call
-      ? finishOf(call.start, { requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message, units: { ...call.units } })
-      : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message });
+      ? finishOf(call.start, { requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message, units: { ...call.units }, output })
+      : newRecord({ provider: PROVIDER, model: options.model ?? null, phase: 'finish', requestId, status: ok ? 'ok' : 'error', errorType, errorMessage: message, output });
     emit(r);
-    const c = current();
-    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, runId: r.runId ?? c.runId, feature: r.feature ?? c.feature, properties: r.properties ?? c.properties, callName: r.callName ?? c.callName }, r.project, errorType, message);
+    const c = withoutRequestsRun(current());
+    safeSteps((body as any).payload, requestId, { userId: r.userId ?? c.userId, customerId: r.customerId ?? c.customerId, groupId: r.groupId ?? c.groupId, runId: r.runId ?? c.runId, feature: r.feature ?? c.feature, properties: r.properties ?? c.properties, callName: r.callName ?? c.callName }, r.project, errorType, message);
     return true;
   } catch (error) {
     log.warn('could not record a fal webhook', error);
@@ -221,7 +224,7 @@ export function webhook(body: unknown, options: { model?: string } = {}): boolea
   }
 }
 
-type Who = Pick<RecordInput, 'userId' | 'runId' | 'feature' | 'properties' | 'callName'>;
+type Who = Pick<RecordInput, 'userId' | 'customerId' | 'groupId' | 'runId' | 'feature' | 'properties' | 'callName'>;
 
 function safeSteps(result: unknown, runId: unknown, who: Who, project: string | undefined, errorType: string | null = null, message: string | null = null): void {
   try {
@@ -266,6 +269,8 @@ function step(endpoint: unknown, requestId: unknown, runId: string, errorType: s
         parentProvider: PROVIDER,
         parentRequestId: runId,
         userId: who.userId ?? null,
+        customerId: who.customerId ?? null,
+        groupId: who.groupId ?? null,
         runId: who.runId ?? null,
         feature: who.feature ?? null,
         properties: who.properties ?? null,

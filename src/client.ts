@@ -7,6 +7,8 @@
 // INFERENCE_TRACKER_DSN, when set, wins over it, so it can be replaced without changing the code. Without a
 // string nothing is sent, and every hook does nothing: no answer is read, no body parsed.
 //
+// content: true also sends what each call was sent and what came back (see content.ts); off by default.
+//
 // Projects: one process can send some calls to another project, each with its own key:
 //
 //     init(DSN, { projects: { support: SUPPORT_DSN } });
@@ -26,6 +28,7 @@ import { state } from './state.js';
 export const DSN_ENV = 'INFERENCE_TRACKER_DSN';
 export const REPO_ENV = 'INFERENCE_TRACKER_REPO';
 export const ENVIRONMENT_ENV = 'INFERENCE_TRACKER_ENVIRONMENT';
+export const CONTENT_ENV = 'INFERENCE_TRACKER_CONTENT';
 export const DEFAULT_PATH = '/api/ingest';
 
 const REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
@@ -48,6 +51,11 @@ export interface InitOptions extends SenderOptions {
   projects?: Record<string, string | undefined | null>;
   /** false: no hooks; wrap fetch yourself with wrapFetch(). Default true. */
   attach?: boolean;
+  /**
+   * true: each record also carries what was sent and what came back, without files, headers or keys, up to 64 KB
+   * each. INFERENCE_TRACKER_CONTENT=1 turns it on without a change to the code, 0 turns it off. Default false.
+   */
+  content?: boolean;
   logger?: log.Logger;
 }
 
@@ -103,7 +111,7 @@ export function init(dsn?: string | null, options: InitOptions = {}): boolean {
   const s = state();
   try {
     if (options.logger) log.setLogger(options.logger);
-    const { repo: givenRepo, environment: givenEnv, projects, attach: shouldAttach, logger: _logger, post, ...senderOptions } = options;
+    const { repo: givenRepo, environment: givenEnv, projects, attach: shouldAttach, content: askedContent, logger: _logger, post, ...senderOptions } = options;
     const main = dsnFor(dsn, DSN_ENV);
     const environment = givenEnv || process.env[ENVIRONMENT_ENV] || null;
     const given = givenRepo || process.env[REPO_ENV];
@@ -120,6 +128,7 @@ export function init(dsn?: string | null, options: InitOptions = {}): boolean {
       else log.warn(`project "${clean}" has no https://<key>@<host> string (or ${projectEnv(clean)}); its calls won't be sent`);
     }
 
+    s.content = wantsContent(askedContent);
     const settings = JSON.stringify({ wanted: [...wanted], environment, repo, senderOptions, hasPost: !!post });
     if (settings === s.settings) return s.clients.size > 0;
 
@@ -145,6 +154,11 @@ export function init(dsn?: string | null, options: InitOptions = {}): boolean {
   }
 }
 
+function wantsContent(asked: unknown): boolean {
+  const set = (process.env[CONTENT_ENV] ?? '').trim().toLowerCase();
+  return set ? !['0', 'false', 'no', 'off'].includes(set) : asked === true;
+}
+
 /** Whether records are being kept: the hooks do nothing (read no answer, parse no body) when not. */
 export function active(): boolean {
   return state().clients.size > 0;
@@ -155,12 +169,17 @@ export function activeHere(project: string | undefined = current().project): boo
   return state().clients.has(project ?? '');
 }
 
+/** The client that sends for a project; one without a string has none (said once in the log). */
+export function clientOf(project: string | undefined): Client | undefined {
+  const client = state().clients.get(project ?? '');
+  if (!client && state().clients.size > 0) log.warnOnce(`project:${project}`, `no string for project "${project}"; its calls aren't sent`);
+  return client;
+}
+
 /** Queues a finished record for its project. */
 export function send(r: Rec): void {
   try {
-    const client = state().clients.get(r.project ?? '');
-    if (client) client.record(r);
-    else if (state().clients.size > 0) log.warnOnce(`project:${r.project}`, `no string for project "${r.project}"; its calls aren't sent`);
+    clientOf(r.project)?.record(r);
   } catch (error) {
     log.warn('could not queue a record', error);
   }

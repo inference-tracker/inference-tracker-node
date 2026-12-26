@@ -13,6 +13,14 @@
 //
 // An inner block adds its properties to the outer ones; the same name replaces the outer value.
 //
+// Who pays, when that isn't the user, is the customer (a company with many users). Runs that belong together, the
+// steps of a longer job or the turns of a conversation, share a group:
+//
+//     context({ userId: uid, customerId: org.id, groupId: conversation.id }, fn)
+//
+// A web app can leave the user and the run to the helper for its framework (web.ts): it starts a run per request,
+// and setUser() says who it's for where sign-in is checked. What a block sets wins over what the request has.
+//
 // Built on AsyncLocalStorage, so each request in a server that runs many at once keeps its own values, through
 // awaits, timers and callbacks started inside the block.
 //
@@ -23,6 +31,8 @@
 // project names one of the projects given to init() ({ projects: { support: '<connection string>' } }): the
 // block's calls are sent with that project's key instead of the default one.
 
+import { randomUUID } from 'node:crypto';
+import * as log from './log.js';
 import { state } from './state.js';
 
 const MAX_LEN = 256;
@@ -32,8 +42,19 @@ const MAX_NAME = 64; // characters of a property's name
 /** The app's own names and values, to group and filter by. */
 export type Properties = Readonly<Record<string, string | number | boolean>>;
 
+// On a context whose run is only the request's: the end of a call started elsewhere isn't part of it.
+export const RUN_OF_REQUEST = Symbol('inference-tracker.run-of-request');
+// The request a context is part of: its user may be known only later than the call.
+export const REQUEST = Symbol('inference-tracker.request');
+
 export interface Context {
+  readonly [RUN_OF_REQUEST]?: boolean;
+  readonly [REQUEST]?: RequestScope;
   readonly userId?: string;
+  /** Who pays, when that isn't the user: a company with many users. */
+  readonly customerId?: string;
+  /** The longer job or conversation the run is part of. */
+  readonly groupId?: string;
   /** One use of a feature. */
   readonly runId?: string;
   /** @deprecated runId's name before 0.3: the same value. */
@@ -49,6 +70,10 @@ export interface Context {
 
 export interface ContextOptions {
   userId?: unknown;
+  /** Who pays, when that isn't the user: a company with many users. */
+  customerId?: unknown;
+  /** The longer job or conversation the run is part of. */
+  groupId?: unknown;
   /** One use of a feature: the app's own id for the job, request or conversation. */
   runId?: unknown;
   /** @deprecated Use runId. Read only when there's no runId. */
@@ -69,10 +94,109 @@ export interface ContextOptions {
 }
 
 const EMPTY: Context = Object.freeze({});
-const FIELDS = ['userId', 'feature', 'parentProvider', 'parentRequestId', 'callName', 'project'] as const;
+const FIELDS = ['userId', 'customerId', 'groupId', 'feature', 'parentProvider', 'parentRequestId', 'callName', 'project'] as const;
+
+/** What the block says, without the request's own part. */
+function block(): Context {
+  return state().context.getStore() ?? EMPTY;
+}
 
 export function current(): Context {
-  return state().context.getStore() ?? EMPTY;
+  const s = state();
+  const ctx = s.context.getStore() ?? EMPTY;
+  const request = s.request.getStore();
+  return request ? request.fill(ctx) : ctx;
+}
+
+/** The context for the end of a call: one started elsewhere (a provider's webhook) isn't part of this request's run. */
+export function withoutRequestsRun(ctx: Context): Context {
+  return ctx[RUN_OF_REQUEST] ? { ...ctx, runId: undefined, taskId: undefined } : ctx;
+}
+
+/**
+ * One request the app is serving: who it's for (as soon as that's known), its run, and its feature when the app
+ * names one. A user found deep inside is there for every call the request makes.
+ */
+export class RequestScope {
+  readonly runId = randomUUID();
+  private userId: string | undefined;
+  private customerId: string | undefined;
+  private told = false; // setUser() was called: the framework's own user isn't looked up any more
+
+  /** `find` says who's signed in, looked up when a call is made: sign-in is often checked after the request came. */
+  constructor(private readonly find?: () => unknown) {}
+
+  tell(userId: unknown, customerId: unknown): void {
+    this.told = true;
+    this.userId = clean(userId);
+    this.customerId = clean(customerId);
+  }
+
+  user(): string | undefined {
+    if (this.userId === undefined && !this.told && this.find) {
+      try {
+        const found = this.find();
+        if (isPromise(found)) {
+          // An async sign-in check: known a moment later, still in time for the record (made when the call ends).
+          this.told = true;
+          found.then((user) => (this.userId ??= userIdOf(user)), () => undefined);
+        } else this.userId = userIdOf(found);
+      } catch (error) {
+        log.debug("could not read the request's user", error);
+      }
+    }
+    return this.userId;
+  }
+
+  customer(userId: string | undefined): string | undefined {
+    return userId === undefined || userId === this.userId ? this.customerId : undefined;
+  }
+
+  /** The context with what the request knows and no block has set. */
+  fill(ctx: Context): Context {
+    const filled: { -readonly [K in keyof Context]: Context[K] } = { ...ctx, [REQUEST]: this };
+    filled.userId = ctx.userId ?? this.user();
+    filled.customerId = ctx.customerId ?? this.customer(ctx.userId);
+    // Not on a call made inside another: it's found through its parent.
+    if (!ctx.runId && !ctx.parentRequestId) {
+      filled.runId = filled.taskId = this.runId;
+      filled[RUN_OF_REQUEST] = true;
+    }
+    return Object.freeze(filled);
+  }
+}
+
+/**
+ * Says who the request being served is for. Call it where sign-in is checked:
+ *
+ *     const session = await auth();
+ *     inferenceTracker.setUser(session.user.id, { customerId: session.organization.id });
+ *
+ * Every call the request makes is that user's. Needs the helper for the app's framework (express(), hono(), route());
+ * anywhere else (a job, a script) it does nothing: use context({ userId }) there.
+ */
+export function setUser(userId: unknown, options: { customerId?: unknown } = {}): void {
+  try {
+    const request = state().request.getStore();
+    if (request) request.tell(userId, options?.customerId);
+    else log.debug('setUser() outside a request does nothing; use context({ userId }, fn)');
+  } catch (error) {
+    log.warn("could not set the request's user", error);
+  }
+}
+
+const ID_NAMES = ['id', 'userId', 'user_id', 'sub', 'uid', '_id'];
+
+/** The id in what an app's sign-in gives: the id itself, or an object that has one. Undefined for a visitor. */
+export function userIdOf(user: unknown): string | undefined {
+  if (typeof user === 'string' || typeof user === 'number' || typeof user === 'bigint') return clean(user);
+  if (!user || typeof user !== 'object') return undefined;
+  for (const name of ID_NAMES) {
+    const value = (user as Record<string, unknown>)[name];
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') return clean(value);
+    if (name === '_id' && value && typeof value === 'object') return clean(value); // a MongoDB id
+  }
+  return undefined;
 }
 
 /**
@@ -81,7 +205,7 @@ export function current(): Context {
  */
 export function context<T>(options: ContextOptions, fn: () => T): T {
   const s = state();
-  let next: Context = current();
+  let next: Context = block();
   try {
     const changes: { -readonly [K in keyof Context]: Context[K] } = {};
     for (const field of FIELDS) {

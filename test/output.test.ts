@@ -1,0 +1,69 @@
+// output(): what a run made, sent to /api/outputs with the key the records use.
+
+import { afterEach, describe, expect, it } from 'vitest';
+import * as tracker from '../src/index.js';
+import type { PostResult } from '../src/sender.js';
+
+const sent: { url: string; key: string; body: any }[] = [];
+let answers: PostResult[] = [];
+const lines: string[] = [];
+
+function start(projects = {}) {
+  sent.length = 0;
+  answers = [];
+  tracker.init('https://k@ingest.acme.test', {
+    background: false,
+    attach: false,
+    projects,
+    flushPause: 0,
+    logger: { warn: (line) => void lines.push(line) },
+    post: async (url, key, body) => (sent.push({ url, key, body }), answers.shift() ?? { outcome: 'sent' }),
+  });
+}
+
+afterEach(async () => {
+  lines.length = 0;
+});
+
+describe('output()', () => {
+  it('belongs to the current run', async () => {
+    start();
+    tracker.context({ runId: 'r1' }, () => {
+      tracker.output('photo_2', { type: 'image', url: 'https://cdn.acme.test/2.png?sig=1' });
+      tracker.output('answer', { text: 'Done', delivered: false, createdAt: new Date(1796119200_000) });
+    });
+    expect(await tracker.flush(5)).toBe(true);
+    expect(sent.map((s) => [s.url, s.key])).toEqual([['https://ingest.acme.test/api/outputs', 'k'], ['https://ingest.acme.test/api/outputs', 'k']]);
+    expect(sent[0].body).toEqual({ run_id: 'r1', output: 'photo_2', type: 'image', url: 'https://cdn.acme.test/2.png?sig=1', delivered: true, created_at: expect.any(Number) });
+    expect(sent[1].body).toEqual({ run_id: 'r1', output: 'answer', type: 'text', text: 'Done', delivered: false, created_at: 1796119200 });
+  });
+
+  it('needs a run, never sends bytes, and calls an unknown type a file', async () => {
+    start();
+    tracker.output('a', { text: 'x' });
+    tracker.output('b', { type: 'image', url: 'data:image/png;base64,AAAA', runId: 'r2' });
+    tracker.output('c', { type: 'hologram' as never, url: 'https://cdn.acme.test/c', runId: 'r2' });
+    await tracker.flush(5);
+    expect(lines.join()).toContain('needs a run');
+    expect(sent.map((s) => s.body.output)).toEqual(['b', 'c']);
+    expect(sent[0].body.url).toBeUndefined();
+    expect(sent[1].body.type).toBe('file');
+  });
+
+  it('is kept for later when the server is busy, and dropped when refused', async () => {
+    start();
+    answers = [{ outcome: 'retry', status: 503 }, { outcome: 'rejected', status: 404 }];
+    tracker.output('a', { text: 'x', runId: 'r1' });
+    expect(await tracker.flush(5)).toBe(false);
+    expect(await tracker.flush(5)).toBe(true);
+    expect(sent).toHaveLength(2);
+    expect(lines.join()).toContain('an output was refused (HTTP 404)');
+  });
+
+  it("goes with its project's key", async () => {
+    start({ support: 'https://support-key@ingest.acme.test' });
+    tracker.context({ project: 'support', runId: 'r1' }, () => tracker.output('a', { text: 'x' }));
+    await tracker.flush(5);
+    expect(sent.map((s) => s.key)).toEqual(['support-key']);
+  });
+});

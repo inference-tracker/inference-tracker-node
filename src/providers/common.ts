@@ -1,17 +1,28 @@
 // What every provider's watcher does the same way.
 
 import { send } from '../client.js';
-import type { Exchange } from '../http/exchange.js';
+import { keepsContent } from '../content.js';
+import { REQUEST } from '../context.js';
+import { isObject, type Exchange } from '../http/exchange.js';
 import { asCode, cancelled, errorMessage, errorName, newRecord, type Rec, type RecordInput } from '../record.js';
 
 /** A record for a call seen over HTTP: who it was for, the app's functions and the timing come from the exchange. */
 export function recordFor(ex: Exchange, input: RecordInput): Rec {
   const finish = input.phase === 'finish';
+  if (keepsContent()) input = { ...(finish ? {} : { input: asked(ex) }), ...(input.phase === 'start' || input.status === 'error' ? {} : { output: ex.content }), ...input };
   return newRecord(
     { startedAt: finish ? undefined : ex.startedAt, durationS: ex.durationS, ...input },
     ex.ctx,
     finish ? null : ex.code,
   );
+}
+
+/** What a request asked for: its body, without the model and what only says how to answer. */
+function asked(ex: Exchange): unknown {
+  const body = ex.requestJson();
+  if (!isObject(body)) return body;
+  const { model: _model, stream: _stream, stream_options: _options, ...rest } = body;
+  return rest;
 }
 
 /**
@@ -27,6 +38,8 @@ export function finishOf(start: Rec, input: Omit<RecordInput, 'provider'>): Rec 
       phase: 'finish',
       durationS,
       userId: start.userId,
+      customerId: start.customerId,
+      groupId: start.groupId,
       runId: start.runId,
       feature: start.feature,
       properties: start.properties,
@@ -35,7 +48,7 @@ export function finishOf(start: Rec, input: Omit<RecordInput, 'provider'>): Rec 
       callName: start.callName,
       ...input,
     },
-    { project: start.project },
+    { project: start.project, [REQUEST]: start.request },
     null,
   );
 }

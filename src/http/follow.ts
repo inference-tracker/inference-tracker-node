@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { activeHere } from '../client.js';
 import * as code from '../code.js';
 import { current, type Context } from '../context.js';
+import { answered, keepsContent } from '../content.js';
 import * as log from '../log.js';
 import { BodyReader, bodyJson, bodyKind, seconds, type Exchange, type Watcher } from './exchange.js';
 
@@ -141,6 +142,7 @@ export class Follow {
       this.ex.durationS = seconds(performance.now() - this.ex.clock);
       this.wanted = this.watcher.wantsBody(this.ex);
       if (!this.wanted) this.finish(undefined);
+      else if (this.ex.ok && this.watcher.readsLines?.(this.ex)) this.reader = new BodyReader('lines', (value) => this.watcher.line?.(this.ex, value));
       else this.reader = new BodyReader(bodyKind(this.ex.header('content-type')));
     } catch (error) {
       log.warn('could not read an answer', error);
@@ -206,6 +208,7 @@ export class Follow {
     try {
       body = this.reader ? this.reader.end() : undefined;
       if (body === undefined && !this.ex.ok && this.reader?.unparsed) this.ex.text = this.reader.unparsed;
+      if (this.ex.ok && keepsContent()) this.ex.content = this.reader?.content() ?? answered(body);
     } catch {
       body = undefined;
     }
